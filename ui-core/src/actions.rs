@@ -4,7 +4,7 @@
 //! 加一个动作要改两个地方、还容易漏。这里集中一处：**解析成功即合法**，
 //! `is_action` 与分发共用同一份逻辑，不会漂移。
 
-use super::snapshot::{LogFilter, Page, NAV_PREFIX};
+use super::snapshot::{LogFilter, NAV_PREFIX, Page, TransferMode};
 use super::theme::LINES;
 
 pub const CONNECT: &str = "connect";
@@ -26,6 +26,9 @@ pub const SAVES_REFRESH: &str = "save-refresh";
 pub const SAVES_EXPORT: &str = "save-export";
 pub const SAVES_IMPORT: &str = "save-import";
 pub const SAVES_CANCEL_DELETE: &str = "save-cancel";
+pub const CLOUD_BINDING_CODE: &str = "cloud-binding-code";
+pub const CLOUD_SESSION: &str = "cloud-session";
+pub const CLOUD_SYNC: &str = "cloud-sync";
 /// 阅读统计：从手环重新读一次（页面上叫「读取统计 / 刷新统计」）。
 pub const STATS_REFRESH: &str = "stats-refresh";
 /// 自动存档的槽位键（手动存档用槽号字符串）。
@@ -39,6 +42,8 @@ pub const LINE_ALL: &str = "line:*";
 pub const SYNC_PREFIX: &str = "sync:";
 pub const DELETE_PREFIX: &str = "delete:";
 pub const CHUNK_PREFIX: &str = "chunk:";
+/// 传输模式（正常 / 激进）。值用 `TransferMode::wire()`，别另写一套字符串。
+pub const MODE_PREFIX: &str = "mode:";
 pub const LOG_FILTER_PREFIX: &str = "logfilter:";
 pub const HOVER_PREFIX: &str = "hover:";
 pub const PRESS_PREFIX: &str = "press:";
@@ -58,6 +63,10 @@ pub fn delete_id(pack_id: &str) -> String {
 
 pub fn chunk_id(bytes: usize) -> String {
     format!("{CHUNK_PREFIX}{bytes}")
+}
+
+pub fn mode_id(mode: TransferMode) -> String {
+    format!("{MODE_PREFIX}{}", mode.wire())
 }
 
 /// `None` 表示「全部线路」。
@@ -117,7 +126,7 @@ pub enum Action {
     /// 切换页面。
     Nav(Page),
     Connect,
-    /// 在手环上打开《甜蜜女友2》。
+    /// 在手环上打开《星光咖啡馆与死神之蝶》。
     Launch,
     SyncAll,
     Sync(usize),
@@ -127,6 +136,8 @@ pub enum Action {
     ClearCache,
     Delete(String),
     Chunk(usize),
+    /// 传输模式：正常（每 4 片确认）或激进（粗确认）。见 [`TransferMode`]。
+    Mode(TransferMode),
     AutoLaunch(bool),
     Line(Option<String>),
     LogFilter(LogFilter),
@@ -141,6 +152,9 @@ pub enum Action {
     SavesDelete(Option<usize>),
     SavesConfirmDelete(Option<usize>),
     SavesCancelDelete,
+    CloudBindingCode,
+    CloudSession,
+    CloudSync,
     // ---- 阅读统计 ----
     /// 从手环读一次阅读统计。
     StatsRefresh,
@@ -160,20 +174,30 @@ impl Action {
     /// 这个「刷新」动作要往手环重新拉哪些列表。
     ///
     /// **判定只有这一处**：插件侧的动作分派在 `#[cfg(target_arch = "wasm32")]` 里，
-    /// 宿主机上跑不到（`cargo test -p amakano2-import` 编不到它），而「点一下刷新之后
+    /// 宿主机上跑不到（`cargo test -p cafestella-import` 编不到它），而「点一下刷新之后
     /// 界面该不该变」是用户能直接看见对错的语义，必须有能在本地跑的守护用例。
     /// 插件侧照这份计划发请求（`run_refresh`），不自己再判一遍。
     pub fn refresh_plan(self) -> RefreshPlan {
         match self {
-            Action::RefreshList => RefreshPlan { pack_list: true, ..RefreshPlan::default() },
+            Action::RefreshList => RefreshPlan {
+                pack_list: true,
+                ..RefreshPlan::default()
+            },
             // ⚠️ 存档页的「刷新」必须**两样都刷**：存档行上的「未安装」徽章是拿
             // **当前**已安装章节列表在渲染时现算的（`Snapshot::saves`）。只刷存档、不刷
             // 章节列表的话，章节列表一变，用户点刷新也看不到任何变化 —— 2026-09 真机
             // 就是这么报上来的（四条存档全标「未安装」，刷新也不变）。
-            Action::SavesRefresh => RefreshPlan { pack_list: true, save_list: true, ..RefreshPlan::default() },
+            Action::SavesRefresh => RefreshPlan {
+                pack_list: true,
+                save_list: true,
+                ..RefreshPlan::default()
+            },
             // 统计页只拉统计：这一页的结论完全来自手环上那张按天的表，
             // 顺手拉章节列表只是白花一次往返。
-            Action::StatsRefresh => RefreshPlan { stats_list: true, ..RefreshPlan::default() },
+            Action::StatsRefresh => RefreshPlan {
+                stats_list: true,
+                ..RefreshPlan::default()
+            },
             _ => RefreshPlan::default(),
         }
     }
@@ -182,22 +206,22 @@ impl Action {
 /// 一次「刷新」要重新拉哪些列表（由 [`Action::refresh_plan`] 判定，插件侧据此发请求）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefreshPlan {
-    /// 重新拉已安装章节列表（`amakano.pack.list`）。
+    /// 重新拉已安装章节列表（`stella.pack.list`）。
     pub pack_list: bool,
-    /// 重新拉手环存档（`amakano.saves.list`）。
+    /// 重新拉手环存档（`stella.saves.list`）。
     pub save_list: bool,
-    /// 重新拉手环上的阅读统计（`amakano.stats.list`）。
+    /// 重新拉手环上的阅读统计（`stella.stats.list`）。
     pub stats_list: bool,
 }
 
 /// 「刷新」里的一次往返。[`refresh_steps`] 给出的就是**发送顺序**。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshStep {
-    /// `amakano.pack.list` → `amakano.pack.list`（已安装章节列表 + 缓存占用）。
+    /// `stella.pack.list` → `stella.pack.list`（已安装章节列表 + 缓存占用）。
     PackList,
-    /// `amakano.saves.list` → `amakano.saves.data`（手环上的存档）。
+    /// `stella.saves.list` → `stella.saves.data`（手环上的存档）。
     SaveList,
-    /// `amakano.stats.list` → `amakano.stats.data`（手环上的阅读统计）。
+    /// `stella.stats.list` → `stella.stats.data`（手环上的阅读统计）。
     StatsList,
 }
 
@@ -251,6 +275,9 @@ pub fn parse(id: &str) -> Option<Action> {
     if let Some(rest) = id.strip_prefix(CHUNK_PREFIX) {
         return rest.parse::<usize>().ok().map(Action::Chunk);
     }
+    if let Some(rest) = id.strip_prefix(MODE_PREFIX) {
+        return TransferMode::parse(rest).map(Action::Mode);
+    }
     if let Some(rest) = id.strip_prefix(LOG_FILTER_PREFIX) {
         return LogFilter::parse(rest).map(Action::LogFilter);
     }
@@ -270,7 +297,9 @@ pub fn parse(id: &str) -> Option<Action> {
         if rest.is_empty() || rest == "*" {
             return Some(Action::Line(None));
         }
-        return LINES.contains(&rest).then(|| Action::Line(Some(rest.to_string())));
+        return LINES
+            .contains(&rest)
+            .then(|| Action::Line(Some(rest.to_string())));
     }
     match id {
         CONNECT => Some(Action::Connect),
@@ -286,6 +315,9 @@ pub fn parse(id: &str) -> Option<Action> {
         SAVES_EXPORT => Some(Action::SavesExport),
         SAVES_IMPORT => Some(Action::SavesImport),
         SAVES_CANCEL_DELETE => Some(Action::SavesCancelDelete),
+        CLOUD_BINDING_CODE => Some(Action::CloudBindingCode),
+        CLOUD_SESSION => Some(Action::CloudSession),
+        CLOUD_SYNC => Some(Action::CloudSync),
         STATS_REFRESH => Some(Action::StatsRefresh),
         _ => None,
     }
@@ -298,14 +330,37 @@ mod tests {
     #[test]
     fn every_generated_id_parses_back() {
         assert_eq!(parse(&sync_id(7)), Some(Action::Sync(7)));
-        assert_eq!(parse(&delete_id("共通线1·归乡")), Some(Action::Delete("共通线1·归乡".into())));
+        assert_eq!(
+            parse(&delete_id("共通线 第1章 · 起始")),
+            Some(Action::Delete("共通线 第1章 · 起始".into()))
+        );
         assert_eq!(parse(&chunk_id(8192)), Some(Action::Chunk(8192)));
+        for mode in TransferMode::ALL {
+            assert_eq!(
+                parse(&mode_id(mode)),
+                Some(Action::Mode(mode)),
+                "{mode:?} 的 id 必须能解析回来"
+            );
+        }
+        assert_eq!(parse("mode:ludicrous"), None);
         assert_eq!(parse(&line_id(None)), Some(Action::Line(None)));
-        assert_eq!(parse(&line_id(Some("玲线"))), Some(Action::Line(Some("玲线".into()))));
-        assert_eq!(parse(&log_filter_id(LogFilter::Error)), Some(Action::LogFilter(LogFilter::Error)));
-        assert_eq!(parse(&hover_id("sync:7")), Some(Action::Hover("sync:7".into())));
+        assert_eq!(
+            parse(&line_id(Some("栞那线"))),
+            Some(Action::Line(Some("栞那线".into())))
+        );
+        assert_eq!(
+            parse(&log_filter_id(LogFilter::Error)),
+            Some(Action::LogFilter(LogFilter::Error))
+        );
+        assert_eq!(
+            parse(&hover_id("sync:7")),
+            Some(Action::Hover("sync:7".into()))
+        );
         // 按下 id 走的是另一条通道，不能和悬停 id 撞车。
-        assert_eq!(parse(&press_id("sync:7")), Some(Action::Press("sync:7".into())));
+        assert_eq!(
+            parse(&press_id("sync:7")),
+            Some(Action::Press("sync:7".into()))
+        );
         assert_ne!(press_id("sync:7"), hover_id("sync:7"));
         for page in Page::ALL {
             // 导航 id 的拼法与派发都用 `Page::action()` 一份实现，不再另养一个 `nav_id`。
@@ -328,20 +383,35 @@ mod tests {
         assert_eq!(parse(SAVES_EXPORT), Some(Action::SavesExport));
         assert_eq!(parse(SAVES_IMPORT), Some(Action::SavesImport));
         assert_eq!(parse(SAVES_CANCEL_DELETE), Some(Action::SavesCancelDelete));
+        assert_eq!(parse(CLOUD_BINDING_CODE), Some(Action::CloudBindingCode));
+        assert_eq!(parse(CLOUD_SESSION), Some(Action::CloudSession));
+        assert_eq!(parse(CLOUD_SYNC), Some(Action::CloudSync));
         assert_eq!(parse(STATS_REFRESH), Some(Action::StatsRefresh));
     }
 
     #[test]
     fn save_slot_ids_round_trip_and_stay_distinct() {
-        assert_eq!(parse(&save_load_id(Some(3))), Some(Action::SavesLoad(Some(3))));
+        assert_eq!(
+            parse(&save_load_id(Some(3))),
+            Some(Action::SavesLoad(Some(3)))
+        );
         assert_eq!(parse(&save_load_id(None)), Some(Action::SavesLoad(None)));
-        assert_eq!(parse(&save_delete_id(Some(3))), Some(Action::SavesDelete(Some(3))));
-        assert_eq!(parse(&save_confirm_id(Some(3))), Some(Action::SavesConfirmDelete(Some(3))));
+        assert_eq!(
+            parse(&save_delete_id(Some(3))),
+            Some(Action::SavesDelete(Some(3)))
+        );
+        assert_eq!(
+            parse(&save_confirm_id(Some(3))),
+            Some(Action::SavesConfirmDelete(Some(3)))
+        );
         // 三个前缀必须互不串味：删除的 id 不能被当成「确认删除」。
         assert_ne!(save_delete_id(Some(3)), save_confirm_id(Some(3)));
         assert_ne!(save_load_id(Some(3)), save_delete_id(Some(3)));
         // 存档前缀与既有的章节删除前缀不能撞。
-        assert_ne!(parse(&save_delete_id(Some(3))), Some(Action::Delete("3".into())));
+        assert_ne!(
+            parse(&save_delete_id(Some(3))),
+            Some(Action::Delete("3".into()))
+        );
         assert_eq!(parse("save-delete:"), None);
         assert_eq!(parse("save-load:x"), None);
         // 自动存档的键是 `auto`，不能和槽号字符串混。
@@ -365,11 +435,21 @@ mod tests {
 
         // 章节页的刷新只管章节列表：那一页上没有存档行，顺手拉存档只是白花一次往返。
         let chapter = parse(REFRESH).expect("章节页的刷新").refresh_plan();
-        assert_eq!(chapter, RefreshPlan { pack_list: true, ..RefreshPlan::default() });
+        assert_eq!(
+            chapter,
+            RefreshPlan {
+                pack_list: true,
+                ..RefreshPlan::default()
+            }
+        );
 
         // 别的动作都不是「刷新」（别让「导出」这类动作跟着去拉列表）。
         for id in [SAVES_EXPORT, SAVES_IMPORT, CONNECT, CLEAR_CACHE] {
-            assert_eq!(parse(id).expect(id).refresh_plan(), RefreshPlan::default(), "{id}");
+            assert_eq!(
+                parse(id).expect(id).refresh_plan(),
+                RefreshPlan::default(),
+                "{id}"
+            );
         }
     }
 
@@ -377,13 +457,22 @@ mod tests {
     #[test]
     fn stats_page_refresh_only_repulls_the_stats() {
         let plan = parse(STATS_REFRESH).expect("统计页的刷新").refresh_plan();
-        assert_eq!(plan, RefreshPlan { stats_list: true, ..RefreshPlan::default() });
+        assert_eq!(
+            plan,
+            RefreshPlan {
+                stats_list: true,
+                ..RefreshPlan::default()
+            }
+        );
         assert_eq!(refresh_steps(plan), vec![RefreshStep::StatsList]);
 
         // 存档页的刷新**不许**顺手拉统计：那一页上没有统计行，白花一次往返。
         let saves = parse(SAVES_REFRESH).expect("存档页的刷新").refresh_plan();
         assert!(!saves.stats_list);
-        assert_eq!(refresh_steps(saves), vec![RefreshStep::PackList, RefreshStep::SaveList]);
+        assert_eq!(
+            refresh_steps(saves),
+            vec![RefreshStep::PackList, RefreshStep::SaveList]
+        );
     }
 
     /// 「刷新」的发送顺序：**章节列表在前、存档在后**。
@@ -431,12 +520,26 @@ mod tests {
     /// 这两个 id 必须解析不出来，谁把章节的确认流程加回来就会在这里露馅。
     #[test]
     fn chapter_delete_confirmation_stays_deleted() {
-        assert_eq!(parse("confirm:共通线1·归乡"), None, "章节删除不再有二次确认");
-        assert_eq!(parse("cancel-delete"), None, "取消删除这个动作随确认流程一起删除");
+        assert_eq!(
+            parse("confirm:共通线1·归乡"),
+            None,
+            "章节删除不再有二次确认"
+        );
+        assert_eq!(
+            parse("cancel-delete"),
+            None,
+            "取消删除这个动作随确认流程一起删除"
+        );
         // 但「删除」本身还在，而且没有 `confirm:` 这个前缀。
-        assert_eq!(parse(&delete_id("共通线1·归乡")), Some(Action::Delete("共通线1·归乡".into())));
+        assert_eq!(
+            parse(&delete_id("共通线 第1章 · 起始")),
+            Some(Action::Delete("共通线 第1章 · 起始".into()))
+        );
         // 存档那一套（不可恢复）保留确认：前缀与动作都还在。
-        assert_eq!(parse(&save_confirm_id(Some(1))), Some(Action::SavesConfirmDelete(Some(1))));
+        assert_eq!(
+            parse(&save_confirm_id(Some(1))),
+            Some(Action::SavesConfirmDelete(Some(1)))
+        );
         assert_eq!(parse(SAVES_CANCEL_DELETE), Some(Action::SavesCancelDelete));
     }
 
@@ -453,6 +556,9 @@ mod tests {
     fn line_all_is_wildcard_not_a_line_name() {
         assert_eq!(LINE_ALL, "line:*");
         assert_eq!(parse("line:*"), Some(Action::Line(None)));
-        assert_eq!(parse("line:番外"), Some(Action::Line(Some("番外".into()))));
+        assert_eq!(
+            parse("line:涼音线"),
+            Some(Action::Line(Some("涼音线".into())))
+        );
     }
 }

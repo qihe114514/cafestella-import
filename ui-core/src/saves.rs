@@ -1,4 +1,4 @@
-//! 手环 **回包信封** 的解包（`amakano.saves.data`）。
+//! 手环 **回包信封** 的解包（`stella.saves.data`）。
 //!
 //! ## 为什么单独成模块
 //!
@@ -17,9 +17,8 @@
 //!    拼成完整的 JSON 文本再解析。**单片（`total == 1`）走的是同一条路，没有特例** ——
 //!    真实回包就是单片；一旦为单片写「直接读外层」的捷径，等存档涨到 9 KB 以上开始分片时
 //!    同样的 bug 会原样复发。
-//! 2. **真实回包夹具**（[`BAND_SAVES_FIXTURE`]）：真机日志里抓下来的原文，**逐字节保留**。
-//!    插件侧的单测、预览 `demo()`、手环侧 `tests/save-sync.test.js` 全都用它当输入，
-//!    从此「两侧样本各编一份」这条路被物理堵死。
+//! 2. **本作协议合成夹具**（[`BAND_SAVES_FIXTURE`]）：字段形状与真实回包一致，
+//!    明确不是本作真机抓包。插件与手环侧共用同一份输入，真机验收另行执行。
 //!
 //! 解析失败一律返回 `SaveError`（**可读的中文原因**），绝不 panic、绝不静默变 0 条：
 //! 静默失败正是这次 bug 难查的根源（见 `docs/插件开发注意事项.md`）。
@@ -28,8 +27,8 @@ use serde_json::Value;
 
 use crate::SaveError;
 
-/// 真机抓下来的回包原文（**逐字节保留**）。定义在 `fixture.rs`（由
-/// `tools/gen-band-fixture.mjs` 生成），这里重新导出给插件侧的单测与预览 `demo()` 用。
+/// 本作协议合成夹具。定义在 `fixture.rs`，不是本作真机抓包；
+/// 真实字段形状供插件单测与预览使用。
 pub use crate::fixture::BAND_SAVES_FIXTURE;
 
 /// 与 [`BAND_SAVES_FIXTURE`] **同一份**原文在仓库里的落点。
@@ -38,7 +37,10 @@ pub use crate::fixture::BAND_SAVES_FIXTURE;
 /// 那份测试正是要靠它验「手环发出去的信封能不能被插件解出来」。有一个单测
 /// （`fixture_matches_the_file_the_band_side_test_reads`）盯着两边逐字符一致。
 #[cfg(not(target_arch = "wasm32"))]
-pub const BAND_SAVES_FIXTURE_PATH: &str = "../../../tests/fixtures/band-saves-data.json";
+pub const BAND_SAVES_FIXTURE_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/band-saves-data.json"
+);
 
 /// 解包后的手环存档列表。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +51,8 @@ pub struct BandSaves {
     pub slots: Vec<Value>,
     /// 里层 `slots` 字段（条数）。**只用于交叉核对**，界面一律以 `slots.len()` 为准。
     pub reported: Option<u64>,
+    /// 本机存档修订；旧手环缺失时回 0。
+    pub revision: u64,
     /// 解包过程中值得记一笔的事（目前只有「条数与数组长度不一致」）。
     /// 调用方负责写日志 —— 这里不依赖宿主的日志接口。
     pub warnings: Vec<String>,
@@ -102,7 +106,10 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
     }
     let mut text = String::new();
     for (index, shard) in shards.iter().enumerate() {
-        let seq = shard.get("seq").and_then(Value::as_u64).unwrap_or(index as u64);
+        let seq = shard
+            .get("seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(index as u64);
         text.push_str(&shard_text(shard, seq)?);
     }
     let value: Value = serde_json::from_str(&text).map_err(|error| {
@@ -120,7 +127,11 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
     })?;
     let slots = match object.get("saves") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items.iter().filter(|item| item.is_object()).cloned().collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| item.is_object())
+            .cloned()
+            .collect(),
         Some(other) => {
             return Err(SaveError::new(format!(
                 "手环回包格式不对：saves 应该是数组，实际是{}",
@@ -153,7 +164,13 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         tracing::warn!(reported, actual = slots.len(), "band save count mismatch");
         warnings.push(message);
     }
-    Ok(BandSaves { auto_save, slots, reported, warnings })
+    Ok(BandSaves {
+        auto_save,
+        slots,
+        reported,
+        revision: object.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        warnings,
+    })
 }
 
 /// 错误话里用的「它到底是个什么类型」。
@@ -172,7 +189,11 @@ pub(crate) fn json_kind(value: &Value) -> &'static str {
 ///
 /// 与 `host/saves.rs` 的旧实现同一口径，只是**输入从「外层消息」换成了「解包后的载荷」**。
 /// 字段解读只有一处实现（`SaveSlotView::from_json`），这里不重复第二份。
-pub fn band_rows(auto_save: &Option<Value>, slots: &[Value], installed: &[String]) -> Vec<crate::SaveSlotView> {
+pub fn band_rows(
+    auto_save: &Option<Value>,
+    slots: &[Value],
+    installed: &[String],
+) -> Vec<crate::SaveSlotView> {
     let mut rows = Vec::new();
     if let Some(auto) = auto_save {
         rows.push(crate::SaveSlotView::from_json(auto, None, installed));
@@ -196,25 +217,36 @@ mod tests {
         // 这条用例的存在理由：**它就是 2026-09 真机那个「界面显示 0 条」的 bug**。
         // 拿真机回包当夹具（而不是自己编一份），才可能发现「载荷在 data 字符串里」。
         let message = fixture_message();
-        assert_eq!(message["type"], "amakano.saves.data");
-        assert_eq!(message["requestId"], "saves-1789196046754");
+        assert_eq!(message["type"], "stella.saves.data");
+        assert_eq!(message["requestId"], "saves-cafestella-fixture");
         assert_eq!(message["seq"], 0);
         assert_eq!(message["total"], 1);
         assert_eq!(message["last"], true);
         // 外层**没有** saves/autoSave/slots —— 旧实现就是在这里读空的（永远 0 条）。
-        assert!(message.get("saves").is_none(), "外层不该有 saves：载荷在 data 里");
+        assert!(
+            message.get("saves").is_none(),
+            "外层不该有 saves：载荷在 data 里"
+        );
         assert!(message.get("autoSave").is_none());
         assert!(message.get("slots").is_none());
-        assert!(message["data"].is_string(), "data 是 JSON 字符串，需要再 parse 一次");
+        assert!(
+            message["data"].is_string(),
+            "data 是 JSON 字符串，需要再 parse 一次"
+        );
 
         let saves = band_envelope(&[message]).expect("真机回包必须能解包");
         assert_eq!(saves.len(), 3, "手环上有 3 条手动存档");
         assert_eq!(saves.reported, Some(3), "slots=3 是数字（条数），不是数组");
-        assert!(saves.warnings.is_empty(), "真机回包两边一致，不该有 warning：{:?}", saves.warnings);
+        assert_eq!(saves.revision, 0, "旧手环没有 revision 字段时回 0");
+        assert!(
+            saves.warnings.is_empty(),
+            "真机回包两边一致，不该有 warning：{:?}",
+            saves.warnings
+        );
 
         let auto = saves.auto_save.as_ref().expect("必须有一条自动存档");
-        assert_eq!(auto["chapterTitle"], "共通线 第一章·归乡");
-        assert_eq!(auto["packId"], "共通线1·归乡");
+        assert_eq!(auto["chapterTitle"], "共通线 · 本章资源");
+        assert_eq!(auto["packId"], "共通线");
         assert_eq!(auto["packScene"], 23);
         assert_eq!(auto["savedAt"], 1_789_196_000_769u64);
 
@@ -225,10 +257,10 @@ mod tests {
         assert_eq!(saves.slots[1]["savedAt"], 1_789_195_982_418u64);
         assert_eq!(saves.slots[2]["packScene"], 26);
         assert_eq!(saves.slots[2]["savedAt"], 1_789_196_006_924u64);
-        assert_eq!(saves.slots[2]["chapterTitle"], "共通线 第一章·归乡");
+        assert_eq!(saves.slots[2]["chapterTitle"], "共通线 · 本章资源");
 
         // 拍成界面行：1 条自动存档 + 3 条手动槽，槽号就是数组下标。
-        let installed = vec!["共通线1·归乡".to_string()];
+        let installed = vec!["共通线".to_string()];
         let rows = band_rows(&saves.auto_save, &saves.slots, &installed);
         assert_eq!(rows.len(), 4);
         assert!(rows[0].is_auto() && rows[0].title() == "自动存档");
@@ -236,7 +268,10 @@ mod tests {
         assert_eq!(rows[0].pack_scene, 23, "包内偏移原样带出来，不改写");
         assert_eq!(rows[1].slot, Some(0));
         assert_eq!(rows[3].slot, Some(2));
-        assert!(rows.iter().all(|row| !row.missing), "这一章装了，四条都该可读");
+        assert!(
+            rows.iter().all(|row| !row.missing),
+            "这一章装了，四条都该可读"
+        );
     }
 
     #[test]
@@ -245,7 +280,10 @@ mod tests {
         let saves = band_envelope(&[fixture_message()]).expect("真机回包必须能解包");
         let rows = band_rows(&saves.auto_save, &saves.slots, &[]);
         assert_eq!(rows.len(), 4);
-        assert!(rows.iter().all(|row| row.missing && !row.readable()), "一条都不该可读");
+        assert!(
+            rows.iter().all(|row| row.missing && !row.readable()),
+            "一条都不该可读"
+        );
     }
 
     #[test]
@@ -260,8 +298,8 @@ mod tests {
         let at = payload.len() / 3; // 切在字符边界不安全：这里是 ASCII/UTF-8 混排，所以按字节切
         let head = slice_utf8(&payload, 0, at);
         let tail = slice_utf8(&payload, at, payload.len());
-        let shard0 = json!({ "type": "amakano.saves.data", "requestId": "r1", "seq": 0, "total": 2, "last": false, "data": head });
-        let shard1 = json!({ "type": "amakano.saves.data", "requestId": "r1", "seq": 1, "total": 2, "last": true, "data": tail });
+        let shard0 = json!({ "type": "stella.saves.data", "requestId": "r1", "seq": 0, "total": 2, "last": false, "data": head });
+        let shard1 = json!({ "type": "stella.saves.data", "requestId": "r1", "seq": 1, "total": 2, "last": true, "data": tail });
 
         // 到达顺序：1 → 0。插件按 seq 落位后交出来的是 [0, 1]。
         let mut arrived = vec![(1u64, shard1.clone()), (0u64, shard0.clone())];
@@ -302,8 +340,14 @@ mod tests {
 
         // 片里没有 data 字段：点名是第几片（这一片自己说自己有 1 片，绕过上面那条「没收全」）。
         let missing_data = json!({ "seq": 1, "total": 1, "last": true });
-        let reason = band_envelope(&[missing_data]).unwrap_err().message().to_string();
-        assert!(reason.contains("第 1 片") && reason.contains("data"), "missing_data: {reason}");
+        let reason = band_envelope(&[missing_data])
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(
+            reason.contains("第 1 片") && reason.contains("data"),
+            "missing_data: {reason}"
+        );
 
         // 拼起来不是合法 JSON：要说清「几片、多少字节」。
         let junk = json!({ "seq": 0, "total": 1, "last": true, "data": "{不是 JSON" });
@@ -323,13 +367,21 @@ mod tests {
     #[test]
     fn saves_field_and_count_mismatch_are_named_not_swallowed() {
         // saves 不是数组 → 报错（不是静默 0 条）。
-        let wrong = json!({ "seq": 0, "total": 1, "last": true, "data": r#"{"saves":{},"slots":0}"# });
+        let wrong =
+            json!({ "seq": 0, "total": 1, "last": true, "data": r#"{"saves":{},"slots":0}"# });
         let reason = band_envelope(&[wrong]).unwrap_err().message().to_string();
-        assert!(reason.contains("saves 应该是数组") && reason.contains("对象"), "{reason}");
+        assert!(
+            reason.contains("saves 应该是数组") && reason.contains("对象"),
+            "{reason}"
+        );
 
         // autoSave 不是对象 → 同样报错。
-        let bad_auto = json!({ "seq": 0, "total": 1, "last": true, "data": r#"{"autoSave":[1],"saves":[]}"# });
-        let reason = band_envelope(&[bad_auto]).unwrap_err().message().to_string();
+        let bad_auto =
+            json!({ "seq": 0, "total": 1, "last": true, "data": r#"{"autoSave":[1],"saves":[]}"# });
+        let reason = band_envelope(&[bad_auto])
+            .unwrap_err()
+            .message()
+            .to_string();
         assert!(reason.contains("autoSave 应该是对象"), "{reason}");
 
         // 条数与数组长度不一致：**数组长度优先**，但必须留下一条 warn。
@@ -338,7 +390,11 @@ mod tests {
         assert_eq!(saves.len(), 2, "数组长度优先");
         assert_eq!(saves.reported, Some(5));
         assert_eq!(saves.warnings.len(), 1);
-        assert!(saves.warnings[0].contains("按实际条数显示"), "{:?}", saves.warnings);
+        assert!(
+            saves.warnings[0].contains("按实际条数显示"),
+            "{:?}",
+            saves.warnings
+        );
 
         // 手环上真的一条存档都没有：这是**正常**结果（autoSave 为 null、saves 为空），
         // 与「解析失败」必须能分清。
@@ -355,7 +411,11 @@ mod tests {
         // 文件以一个换行结尾（POSIX 习惯），比较时只去掉这一个换行。
         let text = std::fs::read_to_string(BAND_SAVES_FIXTURE_PATH)
             .unwrap_or_else(|error| panic!("读不到 {BAND_SAVES_FIXTURE_PATH}：{error}"));
-        assert_eq!(text.trim_end_matches('\n'), BAND_SAVES_FIXTURE, "夹具与手环侧读的文件漂开了");
+        assert_eq!(
+            text.trim_end_matches('\n'),
+            BAND_SAVES_FIXTURE,
+            "夹具与手环侧读的文件漂开了"
+        );
 
         // 文件解析出来的外层消息必须和常量一致（含 data 那一层字符串）。
         let from_file: Value = serde_json::from_str(&text).expect("夹具文件必须是合法 JSON");

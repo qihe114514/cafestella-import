@@ -3,8 +3,8 @@
 //! 页面只读这份快照，不直接碰 `State`：渲染期间不需要反复加锁，
 //! 页面逻辑也就能脱离宿主和业务状态单独测试。
 
-use std::sync::Arc;
 use super::errors::ErrorView;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -28,8 +28,120 @@ pub enum Page {
 
 pub const NAV_PREFIX: &str = "nav:";
 
-/// 分片字节数可选项：越大越快；传输中断后不自动改档，按断点继续传。
-pub const CHUNK_OPTIONS: [usize; 3] = [4096, 8192, 16384];
+/// 分片可选项。32 KB 只在手环能力协商允许时使用；旧应用自动压回 16 KB。
+pub const CHUNK_OPTIONS: [usize; 3] = [8192, 16384, 32768];
+
+/// 正常档及时确认，激进档减少确认消息但丢片要重发整窗。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransferMode {
+    Steady,
+    Turbo,
+}
+
+/// 两档协议参数的唯一事实来源，发片与界面说明共用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeParams {
+    pub chunk_bytes: usize,
+    pub initial_window: usize,
+    pub window_cap: usize,
+    pub inflight_bytes: usize,
+    pub wire_bytes: usize,
+    pub ack_every: usize,
+    pub ack_ms: u64,
+    pub tick_ms: u64,
+    pub stall_floor_ms: u64,
+    pub give_up_stalls: u8,
+}
+
+impl TransferMode {
+    pub const ALL: [TransferMode; 2] = [TransferMode::Steady, TransferMode::Turbo];
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::Turbo => "turbo",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.wire() == value)
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Steady => "正常",
+            Self::Turbo => "激进",
+        }
+    }
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Steady => "每 4 片确认一次：丢片立刻补，最稳",
+            Self::Turbo => "分片翻倍、写满一窗才确认：最快，丢片要重发一整窗",
+        }
+    }
+    pub const fn params(self) -> ModeParams {
+        match self {
+            Self::Steady => ModeParams {
+                chunk_bytes: 16384,
+                initial_window: 6,
+                window_cap: 10,
+                inflight_bytes: 128 * 1024,
+                wire_bytes: 32 * 1024,
+                ack_every: 4,
+                ack_ms: 90,
+                tick_ms: 60,
+                stall_floor_ms: 1500,
+                give_up_stalls: 6,
+            },
+            Self::Turbo => ModeParams {
+                chunk_bytes: 32768,
+                initial_window: 6,
+                window_cap: 8,
+                inflight_bytes: 256 * 1024,
+                wire_bytes: 48 * 1024,
+                ack_every: 8,
+                ack_ms: 1200,
+                tick_ms: 25,
+                stall_floor_ms: 6000,
+                give_up_stalls: 4,
+            },
+        }
+    }
+    pub const fn default_chunk(self) -> usize {
+        self.params().chunk_bytes
+    }
+}
+impl Default for TransferMode {
+    fn default() -> Self {
+        Self::Steady
+    }
+}
+
+#[cfg(test)]
+mod transfer_mode_tests {
+    use super::*;
+    #[test]
+    fn mode_parameters_keep_transport_safe_and_recoverable() {
+        let steady = TransferMode::Steady.params();
+        let turbo = TransferMode::Turbo.params();
+        assert!(
+            turbo.chunk_bytes > steady.chunk_bytes && turbo.inflight_bytes > steady.inflight_bytes
+        );
+        assert!(turbo.ack_every > steady.ack_every && turbo.ack_ms > steady.ack_ms);
+        assert!(turbo.stall_floor_ms >= turbo.ack_ms * 3);
+        for mode in TransferMode::ALL {
+            let params = mode.params();
+            assert_eq!(TransferMode::parse(mode.wire()), Some(mode));
+            assert!(CHUNK_OPTIONS.contains(&mode.default_chunk()));
+            assert!(params.initial_window <= params.window_cap);
+            assert!(
+                params.ack_every
+                    <= (params.inflight_bytes / params.chunk_bytes).min(params.window_cap)
+            );
+            assert!(
+                params.wire_bytes > params.chunk_bytes.div_ceil(3) * 4
+                    && params.wire_bytes <= 64 * 1024
+            );
+        }
+    }
+}
 
 /// 手环端保留的手动存档上限（手环 `saves.ux` 里没有硬上限，这个数只用于界面提示）。
 pub const MAX_SLOTS: usize = 20;
@@ -38,7 +150,7 @@ pub const MAX_SLOTS: usize = 20;
 ///
 /// 定义在 `ui-core` 而不是插件侧：信封解包（[`crate::saves`]）与剪贴板导入
 /// （插件的 `host/saves.rs`）用的是同一套失败口径，放两处迟早会说成两句不一样的话。
-/// 插件侧 `src/host/saves.rs` 现在直接 `pub use amakano2_ui::SaveError`。
+/// 插件侧 `src/host/saves.rs` 现在直接 `pub use cafestella_ui::SaveError`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveError {
     message: String,
@@ -46,7 +158,9 @@ pub struct SaveError {
 
 impl SaveError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into() }
+        Self {
+            message: message.into(),
+        }
     }
 
     pub fn message(&self) -> &str {
@@ -134,7 +248,10 @@ impl SessionStage {
 
     /// 第几步（从 0 数）。界面上的分段条按它点亮。
     pub fn index(self) -> usize {
-        SessionStage::ALL.iter().position(|stage| *stage == self).unwrap_or(0)
+        SessionStage::ALL
+            .iter()
+            .position(|stage| *stage == self)
+            .unwrap_or(0)
     }
 
     pub fn label(self) -> &'static str {
@@ -154,11 +271,13 @@ impl SessionStage {
         match self {
             SessionStage::Idle => "点上面的「连接设备」开始",
             SessionStage::DeviceFound => "正在注册回包通道…",
-            SessionStage::ChannelRegistered => "正在等手环应用响应（没反应就在手环上打开《甜蜜女友2》）",
+            SessionStage::ChannelRegistered => {
+                "正在等手环应用响应（没反应就在手环上打开《星光咖啡馆与死神之蝶》）"
+            }
             SessionStage::AppAlive => "正在协商版本与能力…",
             SessionStage::Handshaked => "正在读取手环上已安装的章节…",
             SessionStage::CatalogReady => "可以点某一章的「同步」了",
-            SessionStage::Transferring => "传输中，请把手环停在《甜蜜女友2》页面",
+            SessionStage::Transferring => "传输中，请把手环停在《星光咖啡馆与死神之蝶》页面",
         }
     }
 }
@@ -291,7 +410,7 @@ pub struct DeviceView {
     pub name: String,
     pub addr: String,
     pub connected: bool,
-    /// 手环应用已经回过消息（《甜蜜女友2》确实在前台运行）。
+    /// 手环应用已经回过消息（《星光咖啡馆与死神之蝶》确实在前台运行）。
     pub alive: bool,
     /// 探测尝试次数，用于显示「正在等待应用回应（第 n/12 次）」。
     pub probe_attempt: u32,
@@ -462,7 +581,13 @@ impl SaveSlotView {
     ///
     /// 预览样本（`demo()`）与真机走的是同一个函数，所以截图里的槽位和手环上看到的一致。
     pub fn from_json(value: &serde_json::Value, slot: Option<usize>, installed: &[String]) -> Self {
-        let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let number = |key: &str| {
             value
                 .get(key)
@@ -651,8 +776,16 @@ impl ReadingStatsView {
                 .filter_map(|item| {
                     let item = item.as_object()?;
                     Some(RecentDayView {
-                        date: item.get("date").and_then(Value::as_str).unwrap_or("").to_string(),
-                        label: item.get("label").and_then(Value::as_str).unwrap_or("").to_string(),
+                        date: item
+                            .get("date")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        label: item
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
                         seconds: item.get("seconds").and_then(Value::as_u64).unwrap_or(0),
                     })
                 })
@@ -666,8 +799,15 @@ impl ReadingStatsView {
         };
         Ok(Self {
             today: text("today")?,
-            total_day_count: object.get("totalDayCount").and_then(Value::as_u64).unwrap_or(0),
-            longest_date: object.get("longestDate").and_then(Value::as_str).unwrap_or("").to_string(),
+            total_day_count: object
+                .get("totalDayCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            longest_date: object
+                .get("longestDate")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             reading_days_label: label_of("readingDays")?,
             total_days_label: label_of("totalDays")?,
             total_label: label_of("total")?,
@@ -687,7 +827,11 @@ impl ReadingStatsView {
         if !self.has_data() {
             return "手环上还没有阅读记录".into();
         }
-        let date = if self.today.is_empty() { "统计日期未知".to_string() } else { format!("统计至 {}", self.today) };
+        let date = if self.today.is_empty() {
+            "统计日期未知".to_string()
+        } else {
+            format!("统计至 {}", self.today)
+        };
         format!("累计 {} 天 · {date}", self.total_day_count)
     }
 }
@@ -714,9 +858,9 @@ impl Default for Limits {
         Self {
             request_timeout_ms: 1000,
             saves_timeout_ms: 2000,
-            retry_delay_ms: 1500,
-            max_retries: 4,
-            initial_window: 3,
+            retry_delay_ms: 60,
+            max_retries: 6,
+            initial_window: 6,
             probe_interval_ms: 2500,
             probe_attempts: 12,
             max_pack_bytes: 20_000_000,
@@ -760,6 +904,9 @@ pub struct Snapshot {
     pub cache_bytes: usize,
     pub cache_files: usize,
     pub chunk_bytes: usize,
+    pub transfer_mode: TransferMode,
+    /// 当前手环不支持激进档时，界面显示真实回退原因。
+    pub turbo_blocked: String,
     /// 待同步的章节号（先进先出）。
     pub queue: Vec<usize>,
     pub status: String,
@@ -786,7 +933,7 @@ pub struct Snapshot {
     pub saves_error: String,
     /// 等待二次确认删除的存档槽；`None` 表示没有。自动存档用 `"auto"`。
     pub confirm_delete_save: Option<String>,
-    /// 与手环协商到的存档协议版本；`None` 表示**还没收到 `amakano.app.hello-ok`**
+    /// 与手环协商到的存档协议版本；`None` 表示**还没收到 `stella.app.hello-ok`**
     /// —— 界面上要给出「手环端应用版本过旧」这句人话，不能只说超时。
     pub save_protocol: Option<u32>,
     /// 手环端应用**不支持**存档通道（没回 `hello-ok`，或回了但能力/协议不够用）。
@@ -814,6 +961,12 @@ pub struct Snapshot {
     pub save_export: Option<SaveExportView>,
     /// 上一次「从剪贴板导入」的结果；`None` 表示还没导入过。
     pub save_import: Option<SaveImportView>,
+    pub cloud_phase: String,
+    pub cloud_detail: String,
+    pub cloud_account_name: String,
+    pub cloud_qq: String,
+    pub cloud_code: String,
+    pub cloud_expires_at: String,
     /// 手环上的阅读统计。`None` 表示这一轮还没读到（还没连上 / 还没点刷新）。
     ///
     /// 与存档同一口径：**原始回包在插件侧解**（`ReadingStatsView::from_json`），
@@ -821,7 +974,7 @@ pub struct Snapshot {
     pub stats: Option<ReadingStatsView>,
     /// 阅读统计通道的失败原因（回包读不懂 / 手环没响应），空串表示没问题。
     pub stats_error: String,
-    /// 手环端应用的能力表里有 `stats`（`amakano.app.hello-ok` 里报的）。
+    /// 手环端应用的能力表里有 `stats`（`stella.app.hello-ok` 里报的）。
     pub stats_supported: bool,
     /// 正在读统计：期间禁用刷新按钮，免得用户连点两次。
     pub stats_busy: bool,
@@ -853,7 +1006,9 @@ impl Default for Snapshot {
             resume_checking: false,
             cache_bytes: 0,
             cache_files: 0,
-            chunk_bytes: 8192,
+            chunk_bytes: 16384,
+            transfer_mode: TransferMode::Steady,
+            turbo_blocked: String::new(),
             queue: Vec::new(),
             status: String::new(),
             status_kind: StatusKind::Info,
@@ -873,6 +1028,12 @@ impl Default for Snapshot {
             saves_notice: String::new(),
             save_export: None,
             save_import: None,
+            cloud_phase: "loading".into(),
+            cloud_detail: String::new(),
+            cloud_account_name: String::new(),
+            cloud_qq: String::new(),
+            cloud_code: String::new(),
+            cloud_expires_at: String::new(),
             stats: None,
             stats_error: String::new(),
             stats_supported: false,
@@ -902,11 +1063,19 @@ impl Snapshot {
     }
 
     pub fn pending_bytes(&self) -> usize {
-        self.library.iter().filter(|pack| !pack.installed).map(|pack| pack.bytes).sum()
+        self.library
+            .iter()
+            .filter(|pack| !pack.installed)
+            .map(|pack| pack.bytes)
+            .sum()
     }
 
     pub fn pending_minutes(&self) -> usize {
-        self.library.iter().filter(|pack| !pack.installed).map(|pack| pack.minutes).sum()
+        self.library
+            .iter()
+            .filter(|pack| !pack.installed)
+            .map(|pack| pack.minutes)
+            .sum()
     }
 
     pub fn total_minutes(&self) -> usize {
@@ -928,7 +1097,10 @@ impl Snapshot {
 
     /// 旧版本残留的已安装章节。
     pub fn stale_installed(&self) -> Vec<&InstalledView> {
-        self.installed.iter().filter(|record| record.stale).collect()
+        self.installed
+            .iter()
+            .filter(|record| record.stale)
+            .collect()
     }
 
     /// 传输**真的在跑**吗（同步/继续按钮据此禁用）。
@@ -941,7 +1113,7 @@ impl Snapshot {
     pub fn is_transferring(&self) -> bool {
         self.transfer
             .as_ref()
-            .is_some_and(|transfer| transfer.started && !transfer.ready && !transfer.stalled)
+            .is_some_and(|transfer| transfer.started && !transfer.stalled)
     }
 
     /// 断点指向的那一章在章节库里的编号。
@@ -959,11 +1131,17 @@ impl Snapshot {
     }
     /// 按线路筛选后的章节。
     pub fn filtered_library(&self) -> Vec<&PackView> {
-        self.library.iter().filter(|pack| pack.in_line(self.line_filter.as_deref())).collect()
+        self.library
+            .iter()
+            .filter(|pack| pack.in_line(self.line_filter.as_deref()))
+            .collect()
     }
 
     pub fn filtered_logs(&self) -> Vec<&LogLine> {
-        self.logs.iter().filter(|line| self.log_filter.accepts(line.level)).collect()
+        self.logs
+            .iter()
+            .filter(|line| self.log_filter.accepts(line.level))
+            .collect()
     }
 
     pub fn error_count(&self) -> usize {
@@ -995,7 +1173,11 @@ impl Snapshot {
     /// 那四个徽章永久定死了 —— 章节列表后来更新、用户点「刷新」都不会重算。
     /// 见 `docs/插件开发注意事项.md` 7.9。
     pub fn saves(&self) -> Vec<SaveSlotView> {
-        let installed: Vec<String> = self.installed.iter().map(|record| record.id.clone()).collect();
+        let installed: Vec<String> = self
+            .installed
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
         crate::saves::band_rows(&self.save_auto, &self.save_slots, &installed)
     }
 
@@ -1041,10 +1223,10 @@ impl Snapshot {
     /// 就说清依据是「没有回应版本查询」。
     pub fn band_game_legacy_hint(&self) -> String {
         if self.band_version.is_empty() {
-            "手环上的《甜蜜女友2》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包".into()
+            "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包".into()
         } else {
             format!(
-                "手环上的《甜蜜女友2》是 1.x 旧版（v{}）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包",
+                "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（v{}）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包",
                 self.band_version
             )
         }
@@ -1099,9 +1281,12 @@ impl Snapshot {
         if self.stats_blocked() {
             let version = self.band_version.clone();
             let conclusion = if version.is_empty() {
-                "手环端应用版本过旧，需更新后才能读取阅读统计（手环端应用不支持阅读统计）".to_string()
+                "手环端应用版本过旧，需更新后才能读取阅读统计（手环端应用不支持阅读统计）"
+                    .to_string()
             } else {
-                format!("手环端应用版本过旧，需更新后才能读取阅读统计（手环端应用 v{version} 不支持阅读统计）")
+                format!(
+                    "手环端应用版本过旧，需更新后才能读取阅读统计（手环端应用 v{version} 不支持阅读统计）"
+                )
             };
             return Some((conclusion, "重新安装新版 RPK 后重试".into()));
         }
@@ -1114,7 +1299,11 @@ impl Snapshot {
             return "章节包不可用".into();
         }
         if self.device.connected && self.device.alive {
-            format!("已连接 · {}/{} 章已安装", self.installed_count(), self.library.len())
+            format!(
+                "已连接 · {}/{} 章已安装",
+                self.installed_count(),
+                self.library.len()
+            )
         } else if self.device.connected {
             "已连接手环，等待应用回应".into()
         } else {
@@ -1129,20 +1318,32 @@ impl Snapshot {
     /// 需要用户动手，其余的等它变成第一件时再说。
     pub fn next_step(&self) -> (StatusKind, String) {
         if !self.library_error.is_empty() {
-            return (StatusKind::Bad, "插件里的章节包读不出来，重装一次插件试试".into());
+            return (
+                StatusKind::Bad,
+                "插件里的章节包读不出来，重装一次插件试试".into(),
+            );
         }
         if !self.device.connected {
             return (StatusKind::Warn, "手环还没连上".into());
         }
         if !self.device.alive {
-            return (StatusKind::Warn, "在手环上打开《甜蜜女友2》，这里就会自动接上".into());
+            return (
+                StatusKind::Warn,
+                "在手环上打开《星光咖啡馆与死神之蝶》，这里就会自动接上".into(),
+            );
         }
         // 旧代游戏排在「还有几章没同步」前面：它连一章都同步不了，先解决版本问题。
         if self.band_game_legacy {
-            return (StatusKind::Bad, "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步章节".into());
+            return (
+                StatusKind::Bad,
+                "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步章节".into(),
+            );
         }
         if self.pending_count() > 0 {
-            return (StatusKind::Info, format!("还有 {} 章没同步到手环", self.pending_count()));
+            return (
+                StatusKind::Info,
+                format!("还有 {} 章没同步到手环", self.pending_count()),
+            );
         }
         (StatusKind::Good, "章节都装好了，去手环上开玩吧".into())
     }
@@ -1201,7 +1402,10 @@ mod tests {
         // 而 `is_transferring()` 把它算成「在传」→ 推送页每一章的同步/继续按钮全被禁掉。
         let mut snapshot = Snapshot::default();
         snapshot.transfer = Some(transfer(0, 1000, 0.0));
-        assert!(snapshot.is_transferring(), "还没到期的等待仍算在传（按钮先别放）");
+        assert!(
+            snapshot.is_transferring(),
+            "还没到期的等待仍算在传（按钮先别放）"
+        );
 
         let mut stalled = transfer(0, 1000, 0.0);
         stalled.stalled = true;
@@ -1211,12 +1415,16 @@ mod tests {
             "等待过期 / 握手后长时间静默之后按钮必须放回来，否则用户点什么都动不了"
         );
 
-        // 已经握过手（`ready`）的传输本来就不在这个判据里 —— 它挡住重复点击靠的是插件侧的
-        // `transfer_live`（活着就回一句「同步已开始」），这里只负责「等确认」那一段。
+        // ready 后整个活跃传输期间设置都不可改，断点与当前会话必须保持同一布局。
         let mut running = transfer(500, 1000, 12.0);
         running.ready = true;
         snapshot.transfer = Some(running);
-        assert!(!snapshot.is_transferring());
+        assert!(snapshot.is_transferring(), "ready 后仍须锁定传输模式与分片");
+        let mut expired = transfer(500, 1000, 0.0);
+        expired.ready = true;
+        expired.stalled = true;
+        snapshot.transfer = Some(expired);
+        assert!(!snapshot.is_transferring(), "只有过期会话才允许重新设置");
     }
 
     #[test]
@@ -1266,7 +1474,10 @@ mod tests {
 
     #[test]
     fn sniff_detects_level_tokens() {
-        assert_eq!(LogLevel::sniff("2026-01-01T00:00:00Z ERROR boom"), LogLevel::Error);
+        assert_eq!(
+            LogLevel::sniff("2026-01-01T00:00:00Z ERROR boom"),
+            LogLevel::Error
+        );
         assert_eq!(LogLevel::sniff(" WARN slow"), LogLevel::Warn);
         assert_eq!(LogLevel::sniff(" INFO ok"), LogLevel::Info);
     }
@@ -1274,15 +1485,15 @@ mod tests {
     #[test]
     fn line_filter_keeps_only_matching_routes() {
         let mut first = pack(1, 1, 1, false);
-        first.title = "千岁线1·序章".into();
+        first.title = "栞那线 · 本章资源".into();
         let mut second = pack(2, 1, 1, false);
-        second.title = "玲线1·序章".into();
+        second.title = "夏目线 · 本章资源".into();
         let mut snapshot = Snapshot::default();
         snapshot.library = vec![first, second];
 
         snapshot.line_filter = None;
         assert_eq!(snapshot.filtered_library().len(), 2);
-        snapshot.line_filter = Some("玲线".into());
+        snapshot.line_filter = Some("夏目线".into());
         let filtered = snapshot.filtered_library();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].number, 2);
@@ -1293,7 +1504,10 @@ mod tests {
         let mut view = pack(1, 1_572_864, 95, false);
         // 「阅读」字样必须有：不然「约 54 分钟」会被当成推送耗时（真有人这么误解过）。
         assert_eq!(view.minutes_label(), "阅读约 1 小时 35 分");
-        assert_eq!(view.meta_line(), "阅读约 1 小时 35 分 · 1.50 MB · 10 幕 · 100 句");
+        assert_eq!(
+            view.meta_line(),
+            "阅读约 1 小时 35 分 · 1.50 MB · 10 幕 · 100 句"
+        );
         assert!(view.minutes_label().starts_with("阅读"));
         view.minutes = 59;
         assert_eq!(view.minutes_label(), "阅读约 59 分钟");
@@ -1319,7 +1533,12 @@ mod tests {
 
         // ③ 连上了但手环应用没在跑。
         snapshot.device.connected = true;
-        assert!(snapshot.next_step().1.contains("打开《甜蜜女友2》"));
+        assert!(
+            snapshot
+                .next_step()
+                .1
+                .contains("打开《星光咖啡馆与死神之蝶》")
+        );
 
         // ④ 一切就绪但还有没装的章节。
         snapshot.device.alive = true;
@@ -1349,24 +1568,37 @@ mod tests {
     #[test]
     fn blocked_saves_copy_is_one_conclusion_plus_one_next_step() {
         let mut snapshot = Snapshot::default();
-        assert!(!snapshot.saves_blocked(), "刚起来、还没问过能力时不该出现这张卡");
+        assert!(
+            !snapshot.saves_blocked(),
+            "刚起来、还没问过能力时不该出现这张卡"
+        );
         assert!(snapshot.saves_blocked_notice().is_none());
 
         // ① 没回 hello-ok：结论要给出「没回应」这个依据。
         snapshot.saves_unsupported = true;
         assert!(snapshot.saves_blocked());
         let (conclusion, action) = snapshot.saves_blocked_notice().expect("卡住时要有这张卡");
-        assert_eq!(conclusion.matches("手环端应用版本过旧").count(), 1, "{conclusion}");
+        assert_eq!(
+            conclusion.matches("手环端应用版本过旧").count(),
+            1,
+            "{conclusion}"
+        );
         assert!(conclusion.contains("没有回应"), "{conclusion}");
         assert_eq!(action, "重新安装带存档功能的新版 RPK 后重试");
-        assert!(!action.contains("版本过旧"), "「怎么办」不许重复结论的判断：{action}");
+        assert!(
+            !action.contains("版本过旧"),
+            "「怎么办」不许重复结论的判断：{action}"
+        );
 
         // ② 手环回了、但能力不够：版本号并进同一句结论里，不再多出第三行。
         snapshot.band_version = "0.1.0".into();
         let (answered, _) = snapshot.saves_blocked_notice().expect("卡住时要有这张卡");
         assert!(answered.contains("手环端应用版本过旧"), "{answered}");
         assert!(answered.contains("0.1.0"), "{answered}");
-        assert!(!answered.contains("没有回应"), "手环明明回了，别写成没回应：{answered}");
+        assert!(
+            !answered.contains("没有回应"),
+            "手环明明回了，别写成没回应：{answered}"
+        );
 
         // ③ 协议协商成功 → 整张卡（连同两句话）都消失。
         snapshot.save_protocol = Some(1);
@@ -1385,6 +1617,9 @@ mod tests {
         assert!(!snapshot.saves_blocked(), "协议是好的，不算「版本过旧」");
         let (conclusion, action) = snapshot.saves_blocked_notice().expect("失败要给一张卡");
         assert_eq!(conclusion, snapshot.saves_error);
-        assert!(action.is_empty(), "不是版本问题就不给「重装 RPK」这种下一步");
+        assert!(
+            action.is_empty(),
+            "不是版本问题就不给「重装 RPK」这种下一步"
+        );
     }
 }

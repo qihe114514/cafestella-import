@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / 'dist'
-ENTRY = 'amakano2_import.wasm'
+ENTRY = 'cafestella_import.wasm'
 
 
 def cargo() -> str:
@@ -47,7 +47,7 @@ def main() -> int:
     if not skip_build:
         subprocess.run([cargo(), 'build', '--release'] if release else [cargo(), 'build'], cwd=ROOT, check=True)
     profile = 'release' if release else 'debug'
-    source = ROOT / 'target' / 'wasm32-wasip2' / profile / 'amakano2_import.wasm'
+    source = ROOT / 'target' / 'wasm32-wasip2' / profile / 'cafestella_import.wasm'
     DIST.mkdir(exist_ok=True)
     shutil.copy2(ROOT / 'manifest.json', DIST / 'manifest.json')
     shutil.copy2(ROOT / 'icon.png', DIST / 'icon.png')
@@ -57,8 +57,13 @@ def main() -> int:
         raise SystemExit(f'--skip-build 需要已有 {DIST / ENTRY}')
 
     extra = packaged_files()
+    # 市场按 dist/<additional_files> 逐文件取包；ABP 与目录共用同一份内容。
+    for source, name in extra:
+        target = DIST / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
     if '--package' in sys.argv:
-        output = DIST / 'amakano2-import.abp'
+        output = DIST / 'cafestella-import.abp'
         with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
             for item in [DIST / 'manifest.json', DIST / 'icon.png', DIST / ENTRY]:
                 archive.write(item, item.name)

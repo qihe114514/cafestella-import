@@ -7,9 +7,9 @@
 //! 会**换底色**的容器才挂 `transition`；真机其实补不出跨帧过渡（见 theme.rs），
 //! 挂着只是让预览里的悬停好看一点，界面状态一律靠**换实色**表达。
 
-use super::node::{Node, Tag, badge, label};
 use super::errors::ErrorView;
 use super::human_bytes;
+use super::node::{Node, Tag, badge, label};
 use super::snapshot::{Page, SessionStage, Snapshot, StatusKind};
 use super::theme::*;
 
@@ -79,7 +79,12 @@ pub fn nested(radius: u32) -> Node {
 /// 刻意**不画分隔线**：标签与内容之间的间距已经足够分组，
 /// 每个卡片都来一条横线只会把页面切碎。
 pub fn section(title: &str, hint: Option<String>) -> Node {
-    let mut head = Node::new(Tag::Div).full().row().align("center").justify("between").gap(GAP_SM);
+    let mut head = Node::new(Tag::Div)
+        .full()
+        .row()
+        .align("center")
+        .justify("between")
+        .gap(GAP_SM);
     head = head.child(group_title(title));
     if let Some(hint) = hint {
         head = head.child(meta(hint));
@@ -89,7 +94,12 @@ pub fn section(title: &str, hint: Option<String>) -> Node {
 
 /// 带区块标签 + 右侧小动作按钮的卡片（「刷新」这类跟着列表走的小操作）。
 pub fn section_with_action(title: &str, hint: Option<String>, action: Node) -> Node {
-    let mut head = Node::new(Tag::Div).full().row().align("center").justify("between").gap(GAP_SM);
+    let mut head = Node::new(Tag::Div)
+        .full()
+        .row()
+        .align("center")
+        .justify("between")
+        .gap(GAP_SM);
     head = head.child(group_title(title));
     head = head.child(action);
     if let Some(hint) = hint {
@@ -100,7 +110,10 @@ pub fn section_with_action(title: &str, hint: Option<String>, action: Node) -> N
 
 /// 空状态提示。
 pub fn empty(text: &str) -> Node {
-    nested(ROW_RADIUS).pad(14).align("center").child(label(text, SIZE_SMALL, TEXT_DIM))
+    nested(ROW_RADIUS)
+        .pad(14)
+        .align("center")
+        .child(label(text, SIZE_SMALL, TEXT_DIM))
 }
 
 /// 两栏键值行。
@@ -172,20 +185,36 @@ fn skin(kind: ButtonKind, pressed: bool, _on: bool) -> Skin {
     match kind {
         ButtonKind::Primary | ButtonKind::Chip => Skin {
             fg: BUTTON_PRIMARY_TEXT,
-            bg: if pressed { BUTTON_PRIMARY_PRESSED } else { BUTTON_PRIMARY },
+            bg: if pressed {
+                BUTTON_PRIMARY_PRESSED
+            } else {
+                BUTTON_PRIMARY
+            },
         },
         ButtonKind::Ghost => Skin {
             fg: BUTTON_GHOST_TEXT,
-            bg: if pressed { BUTTON_GHOST_PRESSED } else { BUTTON_GHOST },
+            bg: if pressed {
+                BUTTON_GHOST_PRESSED
+            } else {
+                BUTTON_GHOST
+            },
         },
         // 行内中性：静止时就是一行亮字，按下给一点底色作为反馈。
         ButtonKind::Quiet => Skin {
             fg: TEXT_SUB,
-            bg: if pressed { BUTTON_GHOST_PRESSED } else { TRANSPARENT },
+            bg: if pressed {
+                BUTTON_GHOST_PRESSED
+            } else {
+                TRANSPARENT
+            },
         },
         ButtonKind::Danger => Skin {
             fg: BUTTON_DANGER_TEXT,
-            bg: if pressed { BUTTON_DANGER_PRESSED } else { BUTTON_DANGER },
+            bg: if pressed {
+                BUTTON_DANGER_PRESSED
+            } else {
+                BUTTON_DANGER
+            },
         },
     }
 }
@@ -196,7 +225,13 @@ fn skin(kind: ButtonKind, pressed: bool, _on: bool) -> Skin {
 /// 没有模糊、没有渐变、没有描边、没有阴影、没有缩放动效，内部也没有子元素 ——
 /// 试过做玻璃按钮，这个宿主给不了（`prop()` 逃生舱对 `background` / `box-shadow`
 /// 全是空操作，见 docs/插件开发注意事项.md 6.2），与其做个不像的，不如退回最朴素的形态。
-pub fn button(kind: ButtonKind, text: &str, action: &str, enabled: bool, snapshot: &Snapshot) -> Node {
+pub fn button(
+    kind: ButtonKind,
+    text: &str,
+    action: &str,
+    enabled: bool,
+    snapshot: &Snapshot,
+) -> Node {
     let inline = kind.inline();
     let pressed = enabled && snapshot.is_pressed(action);
     let look = skin(kind, pressed, false);
@@ -214,7 +249,9 @@ pub fn button(kind: ButtonKind, text: &str, action: &str, enabled: bool, snapsho
     if !enabled {
         return node.disabled().opacity(0.42);
     }
-    node.click(action).press(&super::actions::press_id(action)).hover(&hover_key(action))
+    node.click(action)
+        .press(&super::actions::press_id(action))
+        .hover(&hover_key(action))
 }
 
 /// 主操作按钮。
@@ -324,7 +361,13 @@ pub fn scrollable_segmented(
         .full()
         .row()
         .scroll("x")
-        .child(segmented_sized(items, enabled, snapshot, SEGMENT_NARROW_PAD_X, 6))
+        .child(segmented_sized(
+            items,
+            enabled,
+            snapshot,
+            SEGMENT_NARROW_PAD_X,
+            6,
+        ))
 }
 
 /// 小型状态徽章。
@@ -342,12 +385,22 @@ pub fn brand_mark(snapshot: &Snapshot, size: u32) -> Node {
     let Some(image) = snapshot.brand.as_deref() else {
         return orb(size);
     };
-    Node::new(Tag::Image).content(image).w(size).h(size).shrink(0.0).radius(8)
+    Node::new(Tag::Image)
+        .content(image)
+        .w(size)
+        .h(size)
+        .shrink(0.0)
+        .radius(8)
 }
 
 /// 品牌标记的兜底：品牌色方块。
 pub fn orb(size: u32) -> Node {
-    Node::new(Tag::Div).w(size).h(size).shrink(0.0).radius(size / 3).bg(ACCENT_DEEP)
+    Node::new(Tag::Div)
+        .w(size)
+        .h(size)
+        .shrink(0.0)
+        .radius(size / 3)
+        .bg(ACCENT_DEEP)
 }
 
 // ---------------------------------------------------------------- 布局骨架
@@ -364,7 +417,11 @@ pub fn top_bar(snapshot: &Snapshot) -> Node {
         .align("center")
         .gap(GAP)
         .child(brand_mark(snapshot, 28))
-        .child(label("甜蜜女友2", 16, TEXT_MAIN).weight(650).grow(1.0))
+        .child(
+            label("星光咖啡馆与死神之蝶", 16, TEXT_MAIN)
+                .weight(650)
+                .grow(1.0),
+        )
         .child(connection_dot(snapshot))
 }
 
@@ -382,7 +439,12 @@ pub fn connection_dot(snapshot: &Snapshot) -> Node {
     } else {
         TEXT_FAINT
     };
-    Node::new(Tag::Div).w(8).h(8).shrink(0.0).radius(999).bg(color)
+    Node::new(Tag::Div)
+        .w(8)
+        .h(8)
+        .shrink(0.0)
+        .radius(999)
+        .bg(color)
 }
 
 /// 导航条：四个页面标签，**包在横向滚动区里**，放得下时整条居中。
@@ -454,16 +516,29 @@ fn transfer_task(snapshot: &Snapshot) -> Option<Node> {
             } else {
                 "传输中"
             },
-            if transfer.shaky() { StatusKind::Warn } else { StatusKind::Good },
+            if transfer.shaky() {
+                StatusKind::Warn
+            } else {
+                StatusKind::Good
+            },
         );
         let queue = snapshot.queue.len();
-        let queue_note = if queue > 0 { format!(" · 队列 {} 章", queue) } else { String::new() };
+        let queue_note = if queue > 0 {
+            format!(" · 队列 {} 章", queue)
+        } else {
+            String::new()
+        };
         // 还没等到手环确认时**别摆「— · 剩余 —」**：速度与剩余都还没开始量，
         // 两个字都显示成「—」看起来像坏了（用户原话就是这么描述的）。这里直接说在等什么。
         let meta_line = if !transfer.ready {
             format!("已发导入请求，正在等手环确认…{queue_note}")
         } else if queue > 0 {
-            format!("{} · 剩余 {} · 队列 {} 章", transfer.speed_label(), transfer.eta_label(), queue)
+            format!(
+                "{} · 剩余 {} · 队列 {} 章",
+                transfer.speed_label(),
+                transfer.eta_label(),
+                queue
+            )
         } else {
             format!("{} · 剩余 {}", transfer.speed_label(), transfer.eta_label())
         };
@@ -527,7 +602,9 @@ fn transfer_task(snapshot: &Snapshot) -> Option<Node> {
     }
     // 断点查询中：盲区里给一句话，别让用户对着空白猜「到底续不续」。
     snapshot.resume_checking.then(|| {
-        nested(ROW_RADIUS).pad(10).child(label("正在查询手环上的断点…", SIZE_SMALL, TEXT_SUB))
+        nested(ROW_RADIUS)
+            .pad(10)
+            .child(label("正在查询手环上的断点…", SIZE_SMALL, TEXT_SUB))
     })
 }
 
@@ -558,7 +635,13 @@ fn transfer_bar(percent: u32) -> Node {
 
 /// 断点条的亮端用 WARN 黄：这条进度不是「正在发生」，是「待续」。
 fn held_bar(percent: u32) -> Node {
-    super::node::segmented_bar_sized(percent, 28, 12, TRACK, &[WARN.to_string(), WARN.to_string()])
+    super::node::segmented_bar_sized(
+        percent,
+        28,
+        12,
+        TRACK,
+        &[WARN.to_string(), WARN.to_string()],
+    )
 }
 
 /// 顶部常驻设备条：**连接状态与主操作的唯一出口**，固定在任何页面最上方
@@ -575,7 +658,11 @@ pub fn device_bar(snapshot: &Snapshot) -> Node {
     } else {
         (super::actions::CONNECT, "连接设备")
     };
-    let status = if snapshot.status.is_empty() { snapshot.head_line() } else { snapshot.status.clone() };
+    let status = if snapshot.status.is_empty() {
+        snapshot.head_line()
+    } else {
+        snapshot.status.clone()
+    };
     // 正在连接时把连接进度导轨也放在这条里 —— 它同样是「设备相关内容」，要常驻在最上方。
     let mut band = panel(CARD_RADIUS).pad(10).gap(GAP_SM);
     if snapshot.device.connected && !snapshot.device.alive {
@@ -587,7 +674,14 @@ pub fn device_bar(snapshot: &Snapshot) -> Node {
             .row()
             .align("center")
             .gap(GAP)
-            .child(Node::new(Tag::Div).w(6).h(6).shrink(0.0).radius(999).bg(snapshot.status_kind.color()))
+            .child(
+                Node::new(Tag::Div)
+                    .w(6)
+                    .h(6)
+                    .shrink(0.0)
+                    .radius(999)
+                    .bg(snapshot.status_kind.color()),
+            )
             .child(label(status, SIZE_TINY, snapshot.status_kind.color()).grow(1.0))
             .child(primary_button(text, action, true, snapshot)),
     )
@@ -632,11 +726,20 @@ mod tests {
     #[test]
     fn surfaces_are_flat_and_the_inner_one_has_no_stroke() {
         let card = panel(CARD_RADIUS);
-        assert!(card.has("bg"), "面板必须有实色底（`bg()` 是真机唯一生效的填色手段）");
-        assert!(card.has("border"), "一级面板要有极淡描边，才能在彩色壁纸上划出边界");
+        assert!(
+            card.has("bg"),
+            "面板必须有实色底（`bg()` 是真机唯一生效的填色手段）"
+        );
+        assert!(
+            card.has("border"),
+            "一级面板要有极淡描边，才能在彩色壁纸上划出边界"
+        );
         assert!(!card.has("backdrop"), "不要再下发背景模糊");
         assert!(!card.has("background"), "不要再下发渐变");
-        assert!(!card.has("shadow") && !card.has("inset"), "阴影在真机上是空操作，不要再下发");
+        assert!(
+            !card.has("shadow") && !card.has("inset"),
+            "阴影在真机上是空操作，不要再下发"
+        );
 
         let inner = nested(ROW_RADIUS);
         assert!(inner.has("bg"), "二级块要有比一级面板亮一点的实色底");
@@ -655,39 +758,72 @@ mod tests {
         let content = Node::new(Tag::Div).full().prop("marker", "content");
         let root = shell(&snapshot, content);
 
-        assert!(!root.has("bg"), "页面外壳不许自绘底色：要透出宿主自己的背景");
+        assert!(
+            !root.has("bg"),
+            "页面外壳不许自绘底色：要透出宿主自己的背景"
+        );
         assert!(!root.has("background"), "不要渐变");
         assert!(!root.has("backdrop"), "不要模糊");
-        assert!(root.find(|node| node.tag == Tag::Image).is_empty(), "没有品牌图标时不该出现图片层");
+        assert!(
+            root.find(|node| node.tag == Tag::Image).is_empty(),
+            "没有品牌图标时不该出现图片层"
+        );
 
-        assert_eq!(root.get("pl"), None, "不该再下发左内边距（宿主自带左右安全区）");
-        assert_eq!(root.get("pr"), None, "不该再下发右内边距（宿主自带左右安全区）");
+        assert_eq!(
+            root.get("pl"),
+            None,
+            "不该再下发左内边距（宿主自带左右安全区）"
+        );
+        assert_eq!(
+            root.get("pr"),
+            None,
+            "不该再下发右内边距（宿主自带左右安全区）"
+        );
         assert_eq!(root.get("padding"), None, "四边内边距已拆成上下两档");
         assert_eq!(root.get("pt"), Some("18"), "上下内边距保留：18");
         assert_eq!(root.get("pb"), Some("18"), "上下内边距保留：18");
 
-        assert!(!root.has("transform"), "外壳不许再有切页偏移（两帧 + transition 已移除）");
+        assert!(
+            !root.has("transform"),
+            "外壳不许再有切页偏移（两帧 + transition 已移除）"
+        );
         assert!(!root.has("transition"), "外壳不许再挂切页过渡");
         assert!(!root.has("opacity"), "外壳不许再切成半透明");
 
         // 顶栏 + 设备条 + 导航 + 内容（都是外壳的直接子节点；传输条只在有传输时追加）。
         assert_eq!(root.children.len(), 4);
-        assert_eq!(root.children[3].get("marker"), Some("content"), "内容必须是外壳的直接子节点");
+        assert_eq!(
+            root.children[3].get("marker"),
+            Some("content"),
+            "内容必须是外壳的直接子节点"
+        );
         // 设备条必须排在导航之前（常驻在页面最上方）。
-        assert!(root.children[1].texts().contains(&"连接设备"), "设备条要在导航之上");
+        assert!(
+            root.children[1].texts().contains(&"连接设备"),
+            "设备条要在导航之上"
+        );
     }
 
     /// 顶栏压成一行：品牌方块 + 名称 + 状态胶囊，**不再有版本副标题**。
     #[test]
     fn top_bar_is_one_compact_row() {
         let bar = top_bar(&Snapshot::default());
-        let blocks = bar.find(|node| node.get("bg") == Some(ACCENT_DEEP) && node.get("radius") == Some("9"));
-        assert_eq!(blocks.len(), 1, "顶栏应该恰好一个品牌色方块（28/3 = 9 圆角）");
+        let blocks =
+            bar.find(|node| node.get("bg") == Some(ACCENT_DEEP) && node.get("radius") == Some("9"));
+        assert_eq!(
+            blocks.len(),
+            1,
+            "顶栏应该恰好一个品牌色方块（28/3 = 9 圆角）"
+        );
         assert_eq!(bar.children.len(), 3, "顶栏就三块：品牌、名称、状态");
         // 没有图片元素（拿不到图标时回落到品牌色块）。
         assert!(bar.find(|node| node.tag == Tag::Image).is_empty());
         // 版本号不在这里出现（它住在「设置 → 关于」）。
-        assert!(!bar.texts().iter().any(|text| text.contains("插件 v")), "{:?}", bar.texts());
+        assert!(
+            !bar.texts().iter().any(|text| text.contains("插件 v")),
+            "{:?}",
+            bar.texts()
+        );
     }
 
     /// 设备条是**唯一的状态出口**，而且常驻在页面最上方（顶栏之下、导航之上）。
@@ -697,8 +833,15 @@ mod tests {
         snapshot.status = "已连接手环".into();
         let bar = device_bar(&snapshot);
         let texts = bar.texts();
-        assert_eq!(texts.iter().filter(|text| **text == "已连接手环").count(), 1, "{texts:?}");
-        assert!(texts.contains(&"连接设备"), "没连手环时主操作是连接设备：{texts:?}");
+        assert_eq!(
+            texts.iter().filter(|text| **text == "已连接手环").count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"连接设备"),
+            "没连手环时主操作是连接设备：{texts:?}"
+        );
     }
 
     /// 传输中：顶部传输任务卡（章节 + 大号百分比 + 队列）与设备条同时存在，
@@ -709,18 +852,33 @@ mod tests {
         let snapshot = crate::demo();
         let root = shell(&snapshot, Node::new(Tag::Div));
         let texts = root.texts();
-        assert!(texts.iter().any(|text| *text == "33%"), "传输卡要显示百分比：{texts:?}");
-        assert!(texts.iter().any(|text| text.contains("队列")), "要带上队列：{texts:?}");
-        assert!(texts.contains(&"打开游戏"), "设备条与传输卡要同时存在：{texts:?}");
+        assert!(
+            texts.iter().any(|text| *text == "33%"),
+            "传输卡要显示百分比：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("队列")),
+            "要带上队列：{texts:?}"
+        );
+        assert!(
+            texts.contains(&"打开游戏"),
+            "设备条与传输卡要同时存在：{texts:?}"
+        );
 
-        let nav_index =
-            root.children.iter().position(|child| child.tag == Tag::Scroll).expect("导航条是外壳直接子节点");
+        let nav_index = root
+            .children
+            .iter()
+            .position(|child| child.tag == Tag::Scroll)
+            .expect("导航条是外壳直接子节点");
         let task_index = root
             .children
             .iter()
             .position(|child| child.get("bg") == Some(TRANSFER_BG))
             .expect("传输中的外壳里要有传输任务卡");
-        assert!(task_index < nav_index, "传输任务卡必须排在导航之前（页面顶部），不能沉底");
+        assert!(
+            task_index < nav_index,
+            "传输任务卡必须排在导航之前（页面顶部），不能沉底"
+        );
     }
 
     /// 「传输显示常驻」的可测定义：传输中，**每一页**的外壳都渲染同一张传输任务卡，
@@ -738,8 +896,11 @@ mod tests {
                 texts.iter().any(|text| *text == "33%"),
                 "{page:?} 页丢了常驻传输卡：{texts:?}"
             );
-            let nav_index =
-                tree.children.iter().position(|child| child.tag == Tag::Scroll).expect("导航条是外壳直接子节点");
+            let nav_index = tree
+                .children
+                .iter()
+                .position(|child| child.tag == Tag::Scroll)
+                .expect("导航条是外壳直接子节点");
             let task_index = tree
                 .children
                 .iter()
@@ -767,13 +928,18 @@ mod tests {
         });
         let root = shell(&snapshot, Node::new(Tag::Div));
         let texts = root.texts();
-        assert!(texts.contains(&"继续传输"), "断点卡上要有「继续传输」按钮：{texts:?}");
+        assert!(
+            texts.contains(&"继续传输"),
+            "断点卡上要有「继续传输」按钮：{texts:?}"
+        );
         assert!(texts.contains(&"62%"), "断点卡要显示已传百分比：{texts:?}");
         let buttons = root.find(|node| node.get("on.click") == Some(super::super::actions::RESUME));
         assert_eq!(buttons.len(), 1, "「继续传输」按钮恰好一个：{buttons:?}");
         // 断点态用暖黄警示底，与传输中的粉卡区分开。
         assert!(
-            root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG)).len() == 1,
+            root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG))
+                .len()
+                == 1,
             "断点卡要用警示配色"
         );
     }
@@ -787,7 +953,9 @@ mod tests {
         let root = shell(&snapshot, Node::new(Tag::Div));
         let texts = root.texts();
         assert!(
-            texts.iter().any(|text| text.contains("正在查询手环上的断点")),
+            texts
+                .iter()
+                .any(|text| text.contains("正在查询手环上的断点")),
             "查询盲区里要有提示：{texts:?}"
         );
 
@@ -804,7 +972,10 @@ mod tests {
         snapshot.resume_checking = true;
         let root = shell(&snapshot, Node::new(Tag::Div));
         let texts = root.texts();
-        assert!(!texts.iter().any(|text| text.contains("正在查询")), "断点卡出现后查询提示要退场");
+        assert!(
+            !texts.iter().any(|text| text.contains("正在查询")),
+            "断点卡出现后查询提示要退场"
+        );
         assert!(texts.contains(&"继续传输"));
     }
 
@@ -812,8 +983,14 @@ mod tests {
     #[test]
     fn idle_shell_has_no_transfer_card() {
         let root = shell(&Snapshot::default(), Node::new(Tag::Div));
-        assert!(root.find(|node| node.get("bg") == Some(TRANSFER_BG)).is_empty());
-        assert!(root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG)).is_empty());
+        assert!(
+            root.find(|node| node.get("bg") == Some(TRANSFER_BG))
+                .is_empty()
+        );
+        assert!(
+            root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG))
+                .is_empty()
+        );
         assert_eq!(root.children.len(), 4, "顶栏 + 设备条 + 导航 + 内容");
     }
 
@@ -853,9 +1030,21 @@ mod tests {
         let idle = primary_button("连接设备", "connect", true, &Snapshot::default());
 
         assert_eq!(idle.get("bg"), Some(BUTTON_PRIMARY));
-        assert_eq!(pressed.get("bg"), Some(BUTTON_PRIMARY_PRESSED), "按下时底色要换成按下档");
-        assert_eq!(pressed.get("fg"), idle.get("fg"), "按下只换底色，文字色不动");
-        assert_eq!(pressed.get("on.press"), Some("press:connect"), "按下事件要挂在 PointerDown 上");
+        assert_eq!(
+            pressed.get("bg"),
+            Some(BUTTON_PRIMARY_PRESSED),
+            "按下时底色要换成按下档"
+        );
+        assert_eq!(
+            pressed.get("fg"),
+            idle.get("fg"),
+            "按下只换底色，文字色不动"
+        );
+        assert_eq!(
+            pressed.get("on.press"),
+            Some("press:connect"),
+            "按下事件要挂在 PointerDown 上"
+        );
         assert!(!pressed.has("transform"));
         assert!(!pressed.has("transition"));
         assert!(pressed.children.is_empty());
@@ -866,16 +1055,35 @@ mod tests {
     fn every_button_kind_is_a_plain_filled_button() {
         let snapshot = Snapshot::default();
         let kinds = [
-            ("primary", primary_button("同步", "sync-all", true, &snapshot), BUTTON_PRIMARY),
-            ("chip", accent_chip("同步", "sync:1", true, &snapshot), BUTTON_PRIMARY),
-            ("ghost", ghost_button("刷新", "refresh-list", true, &snapshot), BUTTON_GHOST),
-            ("danger", danger_button("删除", "delete:x", true, &snapshot), BUTTON_DANGER),
+            (
+                "primary",
+                primary_button("同步", "sync-all", true, &snapshot),
+                BUTTON_PRIMARY,
+            ),
+            (
+                "chip",
+                accent_chip("同步", "sync:1", true, &snapshot),
+                BUTTON_PRIMARY,
+            ),
+            (
+                "ghost",
+                ghost_button("刷新", "refresh-list", true, &snapshot),
+                BUTTON_GHOST,
+            ),
+            (
+                "danger",
+                danger_button("删除", "delete:x", true, &snapshot),
+                BUTTON_DANGER,
+            ),
         ];
         for (name, node, fill) in kinds {
             assert_eq!(node.get("bg"), Some(fill), "{name} 要有实色底");
             assert!(!node.has("backdrop"), "{name} 不该有背景模糊");
             assert!(!node.has("background"), "{name} 不该有渐变");
-            assert!(!node.has("border"), "{name} 不需要亮边，实色底已经看得出边界");
+            assert!(
+                !node.has("border"),
+                "{name} 不需要亮边，实色底已经看得出边界"
+            );
             assert!(!node.has("shadow"), "{name} 不该有外投影");
             assert!(node.children.is_empty(), "{name} 内部不该有子元素");
         }
@@ -883,10 +1091,17 @@ mod tests {
         // 纯文字按钮是唯一的例外：静止时不填色，按下才给一点底色作为反馈。
         let quiet = quiet_button("取消", "cancel-delete", true, &snapshot);
         assert_eq!(quiet.get("bg"), Some(TRANSPARENT));
-        assert_eq!(quiet.get("fg"), Some(TEXT_SUB), "行内中性按钮静止时是一行普通亮度的字");
+        assert_eq!(
+            quiet.get("fg"),
+            Some(TEXT_SUB),
+            "行内中性按钮静止时是一行普通亮度的字"
+        );
         let mut hot = Snapshot::default();
         hot.pressed = Some("cancel-delete".into());
-        assert_eq!(quiet_button("取消", "cancel-delete", true, &hot).get("bg"), Some(BUTTON_GHOST_PRESSED));
+        assert_eq!(
+            quiet_button("取消", "cancel-delete", true, &hot).get("bg"),
+            Some(BUTTON_GHOST_PRESSED)
+        );
     }
 
     /// 禁用的按钮既不挂点击也不挂按下，避免「看起来能点」。
@@ -928,23 +1143,49 @@ mod tests {
     #[test]
     fn selected_segment_is_a_single_flat_fill() {
         let snapshot = Snapshot::default();
-        let bar = segmented(&[("全部".into(), "line:*".into(), true), ("玲线".into(), "line:玲线".into(), false)], true, &snapshot);
+        let bar = segmented(
+            &[
+                ("全部".into(), "line:*".into(), true),
+                ("玲线".into(), "line:玲线".into(), false),
+            ],
+            true,
+            &snapshot,
+        );
         let active = &bar.children[0];
-        assert_eq!(active.get("bg"), Some(SURFACE_STRONG), "选中态就是一块更亮的实色");
+        assert_eq!(
+            active.get("bg"),
+            Some(SURFACE_STRONG),
+            "选中态就是一块更亮的实色"
+        );
         assert!(!active.has("background"), "不许再下发渐变");
-        assert!(!active.has("inset") && !active.has("shadow"), "不许再下发内高光/外投影");
+        assert!(
+            !active.has("inset") && !active.has("shadow"),
+            "不许再下发内高光/外投影"
+        );
     }
 
     #[test]
     fn progress_bar_marks_by_percent_and_keeps_segment_count() {
         let bar = transfer_bar(50);
         assert_eq!(bar.children.len(), 28);
-        let filled = bar.children.iter().filter(|child| child.get("bg") != Some(TRACK)).count();
+        let filled = bar
+            .children
+            .iter()
+            .filter(|child| child.get("bg") != Some(TRACK))
+            .count();
         assert_eq!(filled, 14);
         // 每段都靠 flex-grow 撑满，不依赖百分比宽度。
-        assert!(bar.children.iter().all(|child| child.get("grow") == Some("1")));
+        assert!(
+            bar.children
+                .iter()
+                .all(|child| child.get("grow") == Some("1"))
+        );
         // hero 条是 12px 粗。
-        assert!(bar.children.iter().all(|child| child.get("h") == Some("12")));
+        assert!(
+            bar.children
+                .iter()
+                .all(|child| child.get("h") == Some("12"))
+        );
     }
 
     #[test]
@@ -965,7 +1206,10 @@ mod tests {
         for button in nav.find(|node| node.tag == Tag::Button) {
             assert_eq!(button.get("shrink"), Some("0"), "导航项不能被 flex 压窄");
         }
-        assert_eq!(nav.find(|node| node.tag == Tag::Button).len(), Page::ALL.len());
+        assert_eq!(
+            nav.find(|node| node.tag == Tag::Button).len(),
+            Page::ALL.len()
+        );
     }
 
     /// 导航徽标只在**有事要做**时出现：没装的章节数 > 0 才挂数字。
@@ -989,7 +1233,12 @@ mod tests {
         assert!(!texts.contains("设置 0"), "没有错误时不该挂一个 0：{texts}");
 
         snapshot.log_errors = 2;
-        assert!(nav_bar(&snapshot).texts().iter().any(|text| *text == "设置 2"));
+        assert!(
+            nav_bar(&snapshot)
+                .texts()
+                .iter()
+                .any(|text| *text == "设置 2")
+        );
     }
 
     /// 区块标签用次文色：一个卡片里不许有两个都在喊「看我」的标题。
@@ -1030,7 +1279,11 @@ pub fn session_steps(stage: SessionStage) -> Node {
         .align("center")
         .gap(GAP_XS)
         .child(label(format!("{done}/{total}"), SIZE_SMALL, TEXT_DIM).shrink(0.0))
-        .child(label(stage.label(), SIZE_SMALL, TEXT_MAIN).weight(600).shrink(0.0));
+        .child(
+            label(stage.label(), SIZE_SMALL, TEXT_MAIN)
+                .weight(600)
+                .shrink(0.0),
+        );
 
     Node::new(Tag::Div)
         .full()
@@ -1080,9 +1333,7 @@ mod progress_tests {
     fn session_steps_light_up_the_current_stage() {
         for stage in SessionStage::ALL {
             let node = session_steps(stage);
-            let filled = node
-                .find(|item| item.get("bg") == Some(ACCENT))
-                .len();
+            let filled = node.find(|item| item.get("bg") == Some(ACCENT)).len();
             assert_eq!(
                 filled,
                 stage.index() + 1,
@@ -1090,7 +1341,10 @@ mod progress_tests {
                 stage.index() + 1
             );
             let texts = node.texts();
-            assert!(texts.contains(&stage.label()), "{stage:?} 要写出阶段名：{texts:?}");
+            assert!(
+                texts.contains(&stage.label()),
+                "{stage:?} 要写出阶段名：{texts:?}"
+            );
             assert!(
                 texts.contains(&stage.pending_hint()),
                 "{stage:?} 要写出下一步提示：{texts:?}"
@@ -1098,7 +1352,9 @@ mod progress_tests {
         }
         // 分段总数固定 = 阶段总数：少一段就说明有阶段永远点不亮。
         let total = SessionStage::ALL.len();
-        let all_segments = session_steps(SessionStage::Idle).find(|item| item.has("bg")).len();
+        let all_segments = session_steps(SessionStage::Idle)
+            .find(|item| item.has("bg"))
+            .len();
         assert_eq!(all_segments, total);
     }
 
@@ -1109,8 +1365,14 @@ mod progress_tests {
         let card = error_card(&ErrorView::new(code, "write-空间不足"));
         let texts = card.texts();
         assert!(texts.contains(&code.label()), "{texts:?}");
-        assert!(texts.contains(&code.advice()), "「怎么办」不能省：{texts:?}");
-        assert!(texts.contains(&"write-空间不足"), "对端的原文要原样显示：{texts:?}");
+        assert!(
+            texts.contains(&code.advice()),
+            "「怎么办」不能省：{texts:?}"
+        );
+        assert!(
+            texts.contains(&"write-空间不足"),
+            "对端的原文要原样显示：{texts:?}"
+        );
     }
 
     /// 细节为空时不留一行空白。

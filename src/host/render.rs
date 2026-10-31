@@ -1,6 +1,6 @@
 //! 抽象节点树 → 宿主 `ui-v3` 元素。
 //!
-//! 这是整个界面里**唯一**碰宿主 UI 类型的地方：`amakano2_ui` 那边只产出抽象的
+//! 这是整个界面里**唯一**碰宿主 UI 类型的地方：`cafestella_ui` 那边只产出抽象的
 //! [`Node`]，宿主接口以后迭代（比如升到 ui-v4）只需要改这一个文件。
 //!
 //! 两条踩过的坑写在这里，别忘：
@@ -12,12 +12,14 @@
 //!    所以凡是走逃生舱的属性都只是装饰：布局与观感不能依赖它
 //!    —— 底色必须给 `bg()`，别无他法（按钮与面板现在都只是「实色底 + 圆角」）。
 
-use amakano2_ui::{Node, Tag};
-use astrobox_ng_wit::astrobox::psys_host::ui_v3::{self, Element, ElementType, Event, FlexDirection};
+use astrobox_ng_wit::astrobox::psys_host_v4::ui::{
+    self, Element, ElementType, Event, FlexDirection,
+};
+use cafestella_ui::{Node, Tag};
 
 /// 渲染一页。
 pub fn paint(element_id: &str, root: &Node) {
-    ui_v3::render(element_id, to_element(root));
+    ui::render(element_id, to_element(root));
 }
 
 fn to_element(node: &Node) -> Element {
@@ -40,7 +42,8 @@ fn to_element(node: &Node) -> Element {
 
 /// 把一条抽象属性落到宿主元素上。
 fn apply(element: Element, key: &str, value: &str) -> Element {
-    match key {        // 布局
+    match key {
+        // 布局
         "flex" => element.flex().flex_direction(direction(value)),
         "gap" => element.gap(number(value)),
         "align" => match value {
@@ -107,9 +110,15 @@ fn apply(element: Element, key: &str, value: &str) -> Element {
         "disabled" => element.disabled(),
         "nodflt" => element.without_default_styles(),
         "scroll" => match value {
-            "x" => element.prop("overflow-x", "auto").prop("overflow-y", "hidden"),
-            "both" => element.prop("overflow-x", "auto").prop("overflow-y", "auto"),
-            _ => element.prop("overflow-y", "auto").prop("overflow-x", "hidden"),
+            "x" => element
+                .prop("overflow-x", "auto")
+                .prop("overflow-y", "hidden"),
+            "both" => element
+                .prop("overflow-x", "auto")
+                .prop("overflow-y", "auto"),
+            _ => element
+                .prop("overflow-y", "auto")
+                .prop("overflow-x", "hidden"),
         },
         // 交互
         "on.click" => element.on(Event::Click, value),

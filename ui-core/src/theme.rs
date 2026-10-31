@@ -83,26 +83,36 @@ pub const TRANSFER_STROKE: &str = "rgba(242,123,168,0.42)";
 pub const TRANSFER_HELD_BG: &str = "#2E2416";
 pub const TRANSFER_HELD_STROKE: &str = "rgba(232,180,74,0.45)";
 
-/// 线路配色：共通线 / 千岁 / 玲 / 结灯 / 番外。
+/// 线路配色：共通线与五位角色。
 pub const LINE_COMMON: &str = "#8FA3BF";
-pub const LINE_CHITOSE: &str = "#E4739F";
-pub const LINE_REI: &str = "#6EA8FE";
-pub const LINE_YUHI: &str = "#B98CFF";
-pub const LINE_EXTRA: &str = "#E0B25C";
+pub const LINE_KANNA: &str = "#d98b6a";
+pub const LINE_NATSUME: &str = "#7fa8d9";
+pub const LINE_NOZOMI: &str = "#c98ad9";
+pub const LINE_MEI: &str = "#d9c06a";
+pub const LINE_SUZUNE: &str = "#6ad9b8";
 
-/// 按章节标题推断线路，返回线路名。
-/// 章节标题形如「千岁线2·初恋」「番外·结灯」「共通线1·归乡」。
+/// 按资源包标题推断线路；CG/SD 包名先去掉分组前缀再识别。
 pub fn chapter_line(title: &str) -> (&'static str, &'static str) {
-    let name = if title.starts_with("共通") {
+    let name = title.split(" · ").next().unwrap_or(title);
+    let route = name.split_once('·').map_or(name, |(_, suffix)| suffix);
+    let name = if route.starts_with("共通") {
         ("共通线", LINE_COMMON)
-    } else if title.starts_with("千岁") {
-        ("千岁线", LINE_CHITOSE)
-    } else if title.starts_with("玲") {
-        ("玲线", LINE_REI)
-    } else if title.starts_with("结灯") {
-        ("结灯线", LINE_YUHI)
-    } else if title.starts_with("番外") {
-        ("番外", LINE_EXTRA)
+    } else if route.starts_with("栞那") {
+        ("栞那线", LINE_KANNA)
+    } else if route.starts_with("夏目") {
+        ("夏目线", LINE_NATSUME)
+    } else if route.starts_with("墨染") {
+        ("墨染希线", LINE_NOZOMI)
+    } else if route.starts_with("愛衣") {
+        ("愛衣线", LINE_MEI)
+    } else if route.starts_with("涼音") {
+        ("涼音线", LINE_SUZUNE)
+    } else if route.starts_with("公共") {
+        ("公共资源", LINE_COMMON)
+    } else if route.starts_with("其他CG") {
+        ("其他CG", LINE_COMMON)
+    } else if route.starts_with("成人向CG") {
+        ("成人向CG", LINE_COMMON)
     } else {
         ("其他", LINE_COMMON)
     };
@@ -110,7 +120,7 @@ pub fn chapter_line(title: &str) -> (&'static str, &'static str) {
 }
 
 /// 线路筛选用的固定顺序。
-pub const LINES: [&str; 5] = ["共通线", "千岁线", "玲线", "结灯线", "番外"];
+pub const LINES: [&str; 6] = ["共通线", "栞那线", "夏目线", "墨染希线", "愛衣线", "涼音线"];
 
 // ---- 几何 ----
 
@@ -225,7 +235,11 @@ pub fn parse_hex(value: &str) -> Option<(u8, u8, u8)> {
     match body.len() {
         3 => {
             let mut chars = body.chars();
-            Some((expand(chars.next()?)?, expand(chars.next()?)?, expand(chars.next()?)?))
+            Some((
+                expand(chars.next()?)?,
+                expand(chars.next()?)?,
+                expand(chars.next()?)?,
+            ))
         }
         6 => Some((
             u8::from_str_radix(&body[0..2], 16).ok()?,
@@ -238,10 +252,18 @@ pub fn parse_hex(value: &str) -> Option<(u8, u8, u8)> {
 
 /// 在两色之间线性插值（`t` 0→a，1→b）。任一端解析失败时返回 `a` 原样。
 pub fn lerp_hex(a: &str, b: &str, t: f32) -> String {
-    let Some((ar, ag, ab)) = parse_hex(a) else { return a.to_string() };
-    let Some((br, bg, bb)) = parse_hex(b) else { return a.to_string() };
+    let Some((ar, ag, ab)) = parse_hex(a) else {
+        return a.to_string();
+    };
+    let Some((br, bg, bb)) = parse_hex(b) else {
+        return a.to_string();
+    };
     let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
+    let mix = |x: u8, y: u8| {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     format!("#{:02X}{:02X}{:02X}", mix(ar, br), mix(ag, bg), mix(ab, bb))
 }
 
@@ -262,7 +284,11 @@ pub fn format_time_ms(value: u64) -> String {
     let seconds = value / 1000;
     let (_, month, day) = civil_from_days((seconds / 86_400) as i64);
     let rest = seconds % 86_400;
-    format!("{month:02}-{day:02} {:02}:{:02}", rest / 3600, (rest % 3600) / 60)
+    format!(
+        "{month:02}-{day:02} {:02}:{:02}",
+        rest / 3600,
+        (rest % 3600) / 60
+    )
 }
 
 /// 天数（1970-01-01 起）→ 年月日。Howard Hinnant 的 `civil_from_days`，纯整数运算。
@@ -324,11 +350,12 @@ mod tests {
 
     #[test]
     fn chapter_line_maps_every_route() {
-        assert_eq!(chapter_line("共通线1·归乡").0, "共通线");
-        assert_eq!(chapter_line("千岁线2·初恋").0, "千岁线");
-        assert_eq!(chapter_line("玲线3·相伴").0, "玲线");
-        assert_eq!(chapter_line("结灯线1·序章").0, "结灯线");
-        assert_eq!(chapter_line("番外·结灯").0, "番外");
+        assert_eq!(chapter_line("共通线 第1章 · 起始").0, "共通线");
+        assert_eq!(chapter_line("栞那线 第2章 · 人助け").0, "栞那线");
+        assert_eq!(chapter_line("夏目线 第3章 · 心変わり").0, "夏目线");
+        assert_eq!(chapter_line("墨染希线 第4章 · テスト").0, "墨染希线");
+        assert_eq!(chapter_line("愛衣线 第5章 · 修行中").0, "愛衣线");
+        assert_eq!(chapter_line("涼音线 第1章 · 好奇心").0, "涼音线");
         assert_eq!(chapter_line("未知").0, "其他");
     }
 
@@ -336,9 +363,16 @@ mod tests {
     /// （后三者在真机上都是空操作，见文件头注释）。
     #[test]
     fn surfaces_are_three_opaque_steps() {
-        let steps = [("SURFACE", SURFACE), ("SURFACE_SOFT", SURFACE_SOFT), ("SURFACE_STRONG", SURFACE_STRONG)];
+        let steps = [
+            ("SURFACE", SURFACE),
+            ("SURFACE_SOFT", SURFACE_SOFT),
+            ("SURFACE_STRONG", SURFACE_STRONG),
+        ];
         for (name, color) in steps {
-            assert!(color.starts_with('#'), "{name} 应该是不透明实色，实得 {color}");
+            assert!(
+                color.starts_with('#'),
+                "{name} 应该是不透明实色，实得 {color}"
+            );
             assert_eq!(color.len(), 7, "{name} 应该是 6 位十六进制");
         }
         // 三级要真的**一级比一级亮**，否则「抬一层」的语义就没了。
@@ -347,7 +381,10 @@ mod tests {
             u32::from(r) + u32::from(g) + u32::from(b)
         };
         assert!(luma(SURFACE) < luma(SURFACE_SOFT), "二级块要比一级面板亮");
-        assert!(luma(SURFACE_SOFT) < luma(SURFACE_STRONG), "三级块要比二级块亮");
+        assert!(
+            luma(SURFACE_SOFT) < luma(SURFACE_STRONG),
+            "三级块要比二级块亮"
+        );
         assert!(STROKE.starts_with("rgba("), "描边可以半透明");
     }
 
@@ -355,11 +392,21 @@ mod tests {
     #[test]
     fn text_steps_get_dimmer_in_order() {
         assert!(TEXT_MAIN.starts_with('#'), "主文是实色");
-        for (name, value) in [("TEXT_SUB", TEXT_SUB), ("TEXT_DIM", TEXT_DIM), ("TEXT_FAINT", TEXT_FAINT)] {
+        for (name, value) in [
+            ("TEXT_SUB", TEXT_SUB),
+            ("TEXT_DIM", TEXT_DIM),
+            ("TEXT_FAINT", TEXT_FAINT),
+        ] {
             assert!(value.starts_with("rgba("), "{name} 用 alpha 表示深浅");
         }
         let alpha = |value: &str| {
-            value.rsplit(',').next().unwrap().trim_end_matches(')').parse::<f32>().expect("alpha 要能解析")
+            value
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .trim_end_matches(')')
+                .parse::<f32>()
+                .expect("alpha 要能解析")
         };
         assert!(alpha(TEXT_SUB) > alpha(TEXT_DIM), "次文要比弱文亮");
         assert!(alpha(TEXT_DIM) > alpha(TEXT_FAINT), "弱文要比更弱文亮");
@@ -380,7 +427,10 @@ mod tests {
                     "BUTTON_{name} 的{state}必须是不透明实色（6 位十六进制），实得 {color}"
                 );
             }
-            assert_ne!(idle, pressed, "BUTTON_{name} 按下要换一支底色，否则按下去看不出反馈");
+            assert_ne!(
+                idle, pressed,
+                "BUTTON_{name} 按下要换一支底色，否则按下去看不出反馈"
+            );
         }
 
         for (name, color) in [
@@ -392,9 +442,18 @@ mod tests {
         }
 
         // 深色页面上的直觉：粉/红按钮按下变深；石墨底那一支反过来，按下提亮才看得见。
-        assert!(luma(BUTTON_PRIMARY_PRESSED) < luma(BUTTON_PRIMARY), "粉色主按钮按下要变深");
-        assert!(luma(BUTTON_DANGER_PRESSED) < luma(BUTTON_DANGER), "红色危险按钮按下要变深");
-        assert!(luma(BUTTON_GHOST_PRESSED) > luma(BUTTON_GHOST), "石墨底按下要提亮");
+        assert!(
+            luma(BUTTON_PRIMARY_PRESSED) < luma(BUTTON_PRIMARY),
+            "粉色主按钮按下要变深"
+        );
+        assert!(
+            luma(BUTTON_DANGER_PRESSED) < luma(BUTTON_DANGER),
+            "红色危险按钮按下要变深"
+        );
+        assert!(
+            luma(BUTTON_GHOST_PRESSED) > luma(BUTTON_GHOST),
+            "石墨底按下要提亮"
+        );
     }
 
     /// 主操作底色必须是品牌粉那一支 —— 「品牌色只给主操作」是这一版的视觉规矩。

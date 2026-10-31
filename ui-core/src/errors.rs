@@ -76,8 +76,10 @@ impl ErrorCode {
     /// 怎么办。**一句话、可执行**，不要复述标题。
     pub fn advice(self) -> &'static str {
         match self {
-            ErrorCode::Link => "断点已经留在手环上，插件会自动重连并接着传；也可以手动点「连接设备」",
-            ErrorCode::Timeout => "确认手环上《甜蜜女友2》已打开且没被切到后台，再重试",
+            ErrorCode::Link => {
+                "断点已经留在手环上，插件会自动重连并接着传；也可以手动点「连接设备」"
+            }
+            ErrorCode::Timeout => "确认手环上《星光咖啡馆与死神之蝶》已打开且没被切到后台，再重试",
             ErrorCode::Protocol => "更新插件或手环端 RPK 到同一条版本线上再试",
             ErrorCode::Space => "在手环「设置 → 资源包管理」里删掉不用的章节包腾出空间，再重试",
             ErrorCode::Rejected => "换一档分片大小（设置 → 传输分片），或稍后重试",
@@ -85,18 +87,31 @@ impl ErrorCode {
             ErrorCode::Window => "把分片大小改回默认的 8 KB 再试",
             ErrorCode::DeviceReboot => "手环刚重启完，重新点一次「同步」就会从断点接着传",
             ErrorCode::Busy => "等当前这次操作结束，再试一次",
-            ErrorCode::Unknown => "把手环停在《甜蜜女友2》页面再重试；持续失败请把日志发给作者",
+            ErrorCode::Unknown => {
+                "把手环停在《星光咖啡馆与死神之蝶》页面再重试；持续失败请把日志发给作者"
+            }
         }
     }
 
     /// 重试有没有意义。界面据此决定主按钮是「重试」还是「先处理别的」。
     pub fn retryable(self) -> bool {
-        matches!(self, ErrorCode::Link | ErrorCode::Timeout | ErrorCode::DeviceReboot | ErrorCode::Busy | ErrorCode::Rejected | ErrorCode::Unknown)
+        matches!(
+            self,
+            ErrorCode::Link
+                | ErrorCode::Timeout
+                | ErrorCode::DeviceReboot
+                | ErrorCode::Busy
+                | ErrorCode::Rejected
+                | ErrorCode::Unknown
+        )
     }
 
     /// 手环侧需不需要用户动手（腾空间、换档位、更新版本）。
     pub fn needs_user(self) -> bool {
-        matches!(self, ErrorCode::Space | ErrorCode::Protocol | ErrorCode::BadPack | ErrorCode::Window)
+        matches!(
+            self,
+            ErrorCode::Space | ErrorCode::Protocol | ErrorCode::BadPack | ErrorCode::Window
+        )
     }
 }
 
@@ -110,7 +125,10 @@ pub struct ErrorView {
 
 impl ErrorView {
     pub fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
-        Self { code, detail: detail.into() }
+        Self {
+            code,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -136,14 +154,26 @@ mod tests {
         for code in all {
             assert!(!code.label().trim().is_empty(), "{code:?} 没有标题");
             assert!(!code.advice().trim().is_empty(), "{code:?} 没有「怎么办」");
-            assert_ne!(code.label(), code.advice(), "{code:?} 的标题和「怎么办」不能是同一句");
+            assert_ne!(
+                code.label(),
+                code.advice(),
+                "{code:?} 的标题和「怎么办」不能是同一句"
+            );
             // 「怎么办」必须是可执行的一句话，不能只是复述结论。
-            assert!(code.advice().len() >= 8, "{code:?} 的「怎么办」太短：{}", code.advice());
+            assert!(
+                code.advice().len() >= 8,
+                "{code:?} 的「怎么办」太短：{}",
+                code.advice()
+            );
         }
         // 标题两两不同：状态行只显示这一句，撞车就没法判断是哪个失败。
         for (index, code) in all.iter().enumerate() {
             for other in &all[index + 1..] {
-                assert_ne!(code.label(), other.label(), "{code:?} 与 {other:?} 标题撞车");
+                assert_ne!(
+                    code.label(),
+                    other.label(),
+                    "{code:?} 与 {other:?} 标题撞车"
+                );
             }
         }
     }
@@ -152,7 +182,11 @@ mod tests {
     #[test]
     fn 认不出来的码一律_unknown() {
         for raw in ["", "nonsense", "E_SOMETHING_NEW", "写入失败"] {
-            assert_eq!(ErrorCode::from_wire(raw), ErrorCode::Unknown, "{raw} 不该被猜成具体原因");
+            assert_eq!(
+                ErrorCode::from_wire(raw),
+                ErrorCode::Unknown,
+                "{raw} 不该被猜成具体原因"
+            );
         }
     }
 
@@ -165,13 +199,21 @@ mod tests {
         assert_eq!(ErrorCode::from_wire("write"), ErrorCode::Space);
         assert_eq!(ErrorCode::from_wire("registry"), ErrorCode::Space);
         assert_eq!(ErrorCode::from_wire("window"), ErrorCode::Window);
-        assert_eq!(ErrorCode::from_wire("resume-not-at-file-start"), ErrorCode::Window);
+        assert_eq!(
+            ErrorCode::from_wire("resume-not-at-file-start"),
+            ErrorCode::Window
+        );
     }
 
     /// 需要用户动手的那几类不许被当成「重试就好」。
     #[test]
     fn 需要用户动手的失败不可重试() {
-        for code in [ErrorCode::Space, ErrorCode::Protocol, ErrorCode::BadPack, ErrorCode::Window] {
+        for code in [
+            ErrorCode::Space,
+            ErrorCode::Protocol,
+            ErrorCode::BadPack,
+            ErrorCode::Window,
+        ] {
             assert!(code.needs_user(), "{code:?} 应该需要用户动手");
             assert!(!code.retryable(), "{code:?} 不该被当成重试就好");
         }

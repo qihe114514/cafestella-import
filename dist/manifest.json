@@ -1,19 +1,21 @@
 {
-  "name": "甜蜜女友2导入器",
+  "name": "星光咖啡馆导入器",
   "icon": "icon.png",
-  "version": "2.2.0",
-  "description": "把《甜蜜女友2》的章节图片同步到手环，并管理存档与阅读统计",
+  "version": "3.2.1",
+  "description": "把《星光咖啡馆与死神之蝶》的章节图片同步到手环，并管理存档、云同步与阅读统计（API Level 4）",
   "author": "其核",
   "website": "https://miband.qihe0507.top/",
-  "entry": "amakano2_import.wasm",
-  "wasi_version": 2,
-  "api_level": 2,
+  "entry": "cafestella_import.wasm",
+  "wasi_version": 3,
+  "api_level": 4,
   "permissions": [
     "device",
     "ui",
     "interconnect",
     "register_interconnect_recv",
-    "thirdpartyapp"
+    "thirdpartyapp",
+    "account.profile",
+    "network"
   ],
   "additional_files": [
     "packs/p00.pack",
@@ -22,6 +24,22 @@
     "packs/p03.pack",
     "packs/p04.pack",
     "packs/p05.pack",
-    "packs/index.json"
+    "packs/p06.pack",
+    "packs/p07.pack",
+    "packs/p08.pack",
+    "packs/p09.pack",
+    "packs/p10.pack",
+    "packs/p11.pack",
+    "packs/p12.pack",
+    "packs/p13.pack",
+    "packs/p14.pack",
+    "packs/p15.pack",
+    "packs/p16.pack",
+    "packs/p17.pack",
+    "packs/p18.pack",
+    "packs/p19.pack",
+    "packs/p20.pack",
+    "packs/index.json",
+    "packs/cloud-config.json"
   ]
 }

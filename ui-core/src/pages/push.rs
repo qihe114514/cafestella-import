@@ -7,8 +7,8 @@
 
 use super::super::actions;
 use super::super::glass::{
-    accent_chip, alpha, empty, error_card, meta, panel, primary_button,
-    quiet_button, scrollable_segmented, section, section_with_action, state_badge,
+    accent_chip, alpha, empty, error_card, meta, panel, primary_button, quiet_button,
+    scrollable_segmented, section, section_with_action, state_badge,
 };
 use super::super::human_bytes;
 use super::super::node::{Node, Tag, badge, label};
@@ -79,8 +79,11 @@ fn summary(snapshot: &Snapshot) -> Node {
 /// 线路筛选：外层 `Tag::Scroll` + `scroll("x")`，里面每一项 `shrink(0)` ，
 /// 任何 ≤400px 宽度下都只会滚动、不会把「番外」裁掉半个。
 fn filters(snapshot: &Snapshot) -> Node {
-    let mut items =
-        vec![("全部".to_string(), actions::line_id(None), snapshot.line_filter.is_none())];
+    let mut items = vec![(
+        "全部".to_string(),
+        actions::line_id(None),
+        snapshot.line_filter.is_none(),
+    )];
     for line in LINES {
         items.push((
             line.to_string(),
@@ -98,8 +101,12 @@ fn filters(snapshot: &Snapshot) -> Node {
 /// 章节列表。
 fn chapter_list(snapshot: &Snapshot) -> Node {
     let packs = snapshot.filtered_library();
-    let mut container =
-        Node::new(Tag::Scroll).full().scroll("y").maxh(LIB_MAX_HEIGHT).column().gap(GAP_XS);
+    let mut container = Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(LIB_MAX_HEIGHT)
+        .column()
+        .gap(GAP_XS);
     for pack in &packs {
         container = container.child(chapter_row(snapshot, pack));
     }
@@ -166,7 +173,12 @@ fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
     let action = if pack.active {
         state_badge("传输中", StatusKind::Warn)
     } else if is_resume {
-        accent_chip("继续", &actions::sync_id(pack.number), sync_enabled, snapshot)
+        accent_chip(
+            "继续",
+            &actions::sync_id(pack.number),
+            sync_enabled,
+            snapshot,
+        )
     } else {
         accent_chip(
             if pack.installed { "重传" } else { "同步" },
@@ -188,7 +200,14 @@ fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
         .pad(10)
         .radius(ROW_RADIUS)
         .bg(SURFACE_SOFT)
-        .border(1, &if active { alpha(ACCENT, "55") } else { STROKE_SOFT.to_string() })
+        .border(
+            1,
+            &if active {
+                alpha(ACCENT, "55")
+            } else {
+                STROKE_SOFT.to_string()
+            },
+        )
         .child(number_tile)
         .child(text)
         .child(action)
@@ -254,13 +273,25 @@ fn legacy_notice(snapshot: &Snapshot) -> Node {
                 .child(state_badge("游戏版本过旧", StatusKind::Bad))
                 .child(Node::new(Tag::Div).grow(1.0)),
         )
-        .child(label(snapshot.band_game_legacy_hint(), SIZE_SMALL, TEXT_SUB))
-        .child(label(snapshot.band_game_legacy_action(), SIZE_SMALL, TEXT_DIM))
+        .child(label(
+            snapshot.band_game_legacy_hint(),
+            SIZE_SMALL,
+            TEXT_SUB,
+        ))
+        .child(label(
+            snapshot.band_game_legacy_action(),
+            SIZE_SMALL,
+            TEXT_DIM,
+        ))
 }
 
 /// 手环上已安装的章节（+ 刷新入口 + 旧版本残留说明）。
 fn installed_section(snapshot: &Snapshot) -> Node {
-    let hint = format!("{} 章 · {}", snapshot.installed_count(), human_bytes(snapshot.installed_bytes()));
+    let hint = format!(
+        "{} 章 · {}",
+        snapshot.installed_count(),
+        human_bytes(snapshot.installed_bytes())
+    );
     let refresh = quiet_button(
         "刷新",
         actions::REFRESH,
@@ -273,8 +304,12 @@ fn installed_section(snapshot: &Snapshot) -> Node {
         return card.child(empty("手环上一章都没有，同步第一章就会出现在这里"));
     }
 
-    let mut container =
-        Node::new(Tag::Scroll).full().scroll("y").maxh(INSTALLED_MAX_HEIGHT).column().gap(GAP_XS);
+    let mut container = Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(INSTALLED_MAX_HEIGHT)
+        .column()
+        .gap(GAP_XS);
     for record in &snapshot.installed {
         container = container.child(installed_row(snapshot, record));
     }
@@ -298,8 +333,19 @@ fn installed_row(snapshot: &Snapshot, record: &InstalledView) -> Node {
         .gap(3)
         .grow(1.0)
         .shrink(1.0)
-        .child(label(&record.name, SIZE_BODY, if record.stale { WARN } else { TEXT_MAIN }).weight(600))
-        .child(meta(format!("{} · {} 个文件", human_bytes(record.bytes), record.files)));
+        .child(
+            label(
+                &record.name,
+                SIZE_BODY,
+                if record.stale { WARN } else { TEXT_MAIN },
+            )
+            .weight(600),
+        )
+        .child(meta(format!(
+            "{} · {} 个文件",
+            human_bytes(record.bytes),
+            record.files
+        )));
 
     // 同样**不挂 hover**：它在纵向滚动列表里，理由见 `chapter_row`。
     Node::new(Tag::Div)
@@ -312,7 +358,12 @@ fn installed_row(snapshot: &Snapshot, record: &InstalledView) -> Node {
         .bg(SURFACE_SOFT)
         .child(text)
         .child_if(record.stale, badge("旧版本", WARN, WARN_BG))
-        .child(quiet_button("删除", &actions::delete_id(&record.id), true, snapshot))
+        .child(quiet_button(
+            "删除",
+            &actions::delete_id(&record.id),
+            true,
+            snapshot,
+        ))
 }
 
 #[cfg(test)]
@@ -338,7 +389,11 @@ mod tests {
         assert!(!areas.is_empty(), "线路筛选条必须包在一层横向滚动区里");
         let bar = areas
             .iter()
-            .find_map(|area| area.children.first().filter(|bar| bar.children.len() == LINES.len() + 1))
+            .find_map(|area| {
+                area.children
+                    .first()
+                    .filter(|bar| bar.children.len() == LINES.len() + 1)
+            })
             .expect("滚动区里应该有分段控件本体");
         for item in &bar.children {
             assert_eq!(item.get("shrink"), Some("0"), "每一项都不能被 flex 压窄");
@@ -362,7 +417,11 @@ mod tests {
             assert_eq!((number.get("w"), number.get("h")), (Some("36"), Some("36")));
             assert_eq!(number.get("shrink"), Some("0"));
             assert_eq!(text.get("grow"), Some("1"));
-            assert_eq!(text.get("minw"), None, "`minw(180)` 正是按钮被挤出可视区的原因，不许回来");
+            assert_eq!(
+                text.get("minw"),
+                None,
+                "`minw(180)` 正是按钮被挤出可视区的原因，不许回来"
+            );
             assert_eq!(action.get("shrink"), Some("0"));
         }
     }
@@ -376,7 +435,10 @@ mod tests {
             node.get("radius") == Some(ROW_RADIUS.to_string().as_str())
                 && (node.has("on.enter") || node.has("on.leave"))
         });
-        assert!(hovered_rows.is_empty(), "滚动区里的列表行不许挂 hover（会导致滚动位置重置）");
+        assert!(
+            hovered_rows.is_empty(),
+            "滚动区里的列表行不许挂 hover（会导致滚动位置重置）"
+        );
     }
 
     /// 手环已安装清单在**这一页**，每章恰好一个删除按钮；刷新入口只有一个。
@@ -384,15 +446,28 @@ mod tests {
     fn installed_records_and_refresh_live_here_once() {
         let snapshot = demo();
         let tree = render(&snapshot);
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("refresh-list")).len(), 1, "刷新入口只该有一个");
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("refresh-list"))
+                .len(),
+            1,
+            "刷新入口只该有一个"
+        );
         let delete_ids: Vec<&str> = tree
             .find(|node| node.text.as_deref() == Some("删除"))
             .iter()
             .filter_map(|node| node.get("on.click"))
             .collect();
-        assert_eq!(delete_ids.len(), snapshot.installed.len(), "每条记录恰好一个删除按钮：{delete_ids:?}");
+        assert_eq!(
+            delete_ids.len(),
+            snapshot.installed.len(),
+            "每条记录恰好一个删除按钮：{delete_ids:?}"
+        );
         let unique: std::collections::BTreeSet<&str> = delete_ids.iter().copied().collect();
-        assert_eq!(unique.len(), delete_ids.len(), "同一条记录不该有两个删除按钮");
+        assert_eq!(
+            unique.len(),
+            delete_ids.len(),
+            "同一条记录不该有两个删除按钮"
+        );
     }
 
     /// 只有「不正常」才挂徽章：一屏「正常」等于没有信息。
@@ -413,15 +488,26 @@ mod tests {
         snapshot.installed_broken = vec!["玲线2·初恋".to_string(), "结灯线3·相伴".to_string()];
         let texts = render(&snapshot).texts().join(" | ");
         assert!(texts.contains("2 条登记读不出来"), "{texts}");
-        assert!(texts.contains("玲线2·初恋、结灯线3·相伴"), "要逐条点名：{texts}");
+        assert!(
+            texts.contains("玲线2·初恋、结灯线3·相伴"),
+            "要逐条点名：{texts}"
+        );
     }
 
     /// 本页**没有**连接 / 打开游戏按钮：它们在任务条的状态区（单一出口）。
     #[test]
     fn connect_and_launch_actions_live_in_the_mission_bar_only() {
         let tree = render(&demo());
-        assert!(tree.find(|node| node.get("on.click") == Some("connect")).is_empty(), "连接按钮在任务条");
-        assert!(tree.find(|node| node.get("on.click") == Some("launch")).is_empty(), "打开游戏按钮在任务条");
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("connect"))
+                .is_empty(),
+            "连接按钮在任务条"
+        );
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("launch"))
+                .is_empty(),
+            "打开游戏按钮在任务条"
+        );
     }
 
     /// 手环上是 1.x 旧版游戏：卸载重装卡必须出现并说清「为什么、怎么办」，
@@ -436,15 +522,28 @@ mod tests {
         let tree = render(&snapshot);
         let texts = tree.texts().join(" | ");
         assert!(texts.contains("游戏版本过旧"), "{texts}");
-        assert!(texts.contains("1.x 旧版（v1.6.3）"), "版本号要说出来：{texts}");
+        assert!(
+            texts.contains("1.x 旧版（v1.6.3）"),
+            "版本号要说出来：{texts}"
+        );
         assert!(texts.contains("卸载"), "{texts}");
         // 批量同步 + 每章同步/继续：全部不可点（禁用按钮不挂 on.click）。
-        assert!(tree.find(|node| node.get("on.click") == Some(actions::SYNC_ALL)).is_empty());
-        let chips: Vec<_> = tree
-            .find(|node| node.text.as_deref().is_some_and(|t| t == "同步" || t == "重传" || t == "继续"));
+        assert!(
+            tree.find(|node| node.get("on.click") == Some(actions::SYNC_ALL))
+                .is_empty()
+        );
+        let chips: Vec<_> = tree.find(|node| {
+            node.text
+                .as_deref()
+                .is_some_and(|t| t == "同步" || t == "重传" || t == "继续")
+        });
         assert!(!chips.is_empty(), "样例里应该有章节行按钮");
         for chip in &chips {
-            assert_eq!(chip.get("disabled"), Some("1"), "1.x 旧代时章节按钮必须禁用");
+            assert_eq!(
+                chip.get("disabled"),
+                Some("1"),
+                "1.x 旧代时章节按钮必须禁用"
+            );
             assert_eq!(chip.get("on.click"), None);
         }
     }
@@ -459,13 +558,23 @@ mod tests {
         let tree = render(&snapshot);
         let texts = tree.texts().join(" | ");
         assert!(!texts.contains("游戏版本过旧"), "{texts}");
-        assert!(!tree.find(|node| node.get("on.click") == Some(actions::SYNC_ALL)).is_empty());
+        assert!(
+            !tree
+                .find(|node| node.get("on.click") == Some(actions::SYNC_ALL))
+                .is_empty()
+        );
         let chips = tree.find(|node| {
-            node.text.as_deref().is_some_and(|t| t == "同步" || t == "重传" || t == "继续")
+            node.text
+                .as_deref()
+                .is_some_and(|t| t == "同步" || t == "重传" || t == "继续")
         });
         assert!(!chips.is_empty());
         for chip in &chips {
-            assert_ne!(chip.get("disabled"), Some("1"), "非 legacy 的章节按钮不该禁用");
+            assert_ne!(
+                chip.get("disabled"),
+                Some("1"),
+                "非 legacy 的章节按钮不该禁用"
+            );
         }
     }
 }

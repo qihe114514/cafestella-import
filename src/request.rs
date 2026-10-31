@@ -1,7 +1,7 @@
 //! 请求通道的**纯逻辑**：请求种类、按种类的超时策略、以及只有一个坑位的待答请求槽。
 //!
 //! 为什么单开一个文件：`src/host/` 下的东西全被 `#[cfg(target_arch = "wasm32")]` 挡着，
-//! 宿主机上根本编不到（`cargo test -p amakano2-import` 跑的就是宿主机）。而
+//! 宿主机上根本编不到（`cargo test -p cafestella-import` 跑的就是宿主机）。而
 //! 「存档的超时该比章节列表宽」和「迟到的回包不能被当成超时」这两件事是**能直接
 //! 判定对错的语义**，必须有能在本地跑起来的守护用例 —— 所以它们住在这里，不跟宿主走。
 //!
@@ -16,13 +16,16 @@ pub enum RequestKind {
     PackList,
     Delete,
     ClearCache,
-    /// 能力查询：`amakano.app.hello` → `amakano.app.hello-ok`。
+    /// 能力查询：`stella.app.hello` → `stella.app.hello-ok`。
     Hello,
+    /// 心跳：`stella.app.ping` → `stella.app.pong`。手环只回一句话、不读盘，
+    /// 比用 `pack.list` 当探针便宜得多（后者是一次全量扫描 + 注册表重写）。
+    Ping,
     SaveList,
     SavePut,
     SaveDelete,
     SaveActivate,
-    /// 「阅读统计」：`amakano.stats.list` → `amakano.stats.data`。
+    /// 「阅读统计」：`stella.stats.list` → `stella.stats.data`。
     ///
     /// 归在**轻量类**：手环端只是把那张按天的表 JSON 化再回包（几十天、几 KB 级），
     /// 比存档（读两次 storage + 拼 6KB 分片）轻得多，没有理由跟存档一起等宽窗口。
@@ -37,6 +40,7 @@ impl RequestKind {
             RequestKind::Delete => "删除章节包",
             RequestKind::ClearCache => "清理未完成缓存",
             RequestKind::Hello => "查询手环端存档能力",
+            RequestKind::Ping => "手环心跳",
             RequestKind::SaveList => "读取手环存档",
             RequestKind::SavePut => "写入存档",
             RequestKind::SaveDelete => "删除存档",
@@ -62,12 +66,20 @@ impl RequestKind {
 
     /// 首包超时：第一次发出去之后等多久算「没回来」。
     pub fn timeout_ms(self) -> u64 {
-        if self.is_saves() { SAVES_TIMEOUT_MS } else { QUICK_TIMEOUT_MS }
+        if self.is_saves() {
+            SAVES_TIMEOUT_MS
+        } else {
+            QUICK_TIMEOUT_MS
+        }
     }
 
     /// 一次请求最多发几次（含第一次）。
     pub fn max_attempts(self) -> u8 {
-        if self.is_saves() { SAVES_ATTEMPTS } else { QUICK_ATTEMPTS }
+        if self.is_saves() {
+            SAVES_ATTEMPTS
+        } else {
+            QUICK_ATTEMPTS
+        }
     }
 }
 
@@ -128,6 +140,8 @@ pub struct PendingRequest {
     pub id: String,
     pub payload: String,
     pub addr: String,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub session: u64,
     pub attempts: u8,
     /// 轮询探测用的请求：超时不报错、也不重发，交给探测循环决定下一步。
     pub probe: bool,
@@ -202,7 +216,9 @@ impl Slot {
 
     /// 某个请求的定时器到点了。**id 不匹配就是别人的定时器**，什么都不做。
     pub fn on_timeout(&mut self, id: &str) -> TimeoutAction {
-        let Some(request) = self.current.as_mut() else { return TimeoutAction::Ignore };
+        let Some(request) = self.current.as_mut() else {
+            return TimeoutAction::Ignore;
+        };
         if request.id != id {
             return TimeoutAction::Ignore;
         }
@@ -231,6 +247,7 @@ mod tests {
             id: id.into(),
             payload: format!("{{\"requestId\":\"{id}\"}}"),
             addr: "AA:BB".into(),
+            session: 1,
             attempts: 1,
             probe: false,
         }
@@ -246,6 +263,7 @@ mod tests {
             RequestKind::Delete,
             RequestKind::ClearCache,
             RequestKind::Hello,
+            RequestKind::Ping,
             RequestKind::SaveList,
             RequestKind::SavePut,
             RequestKind::SaveDelete,
@@ -257,14 +275,20 @@ mod tests {
             assert!(!label.trim().is_empty(), "{kind:?} 没有状态行文案");
             if kind.is_saves() {
                 // 「读档」也是存档通道的说法，所以词汇表收这三个。
-                let readable = ["存档", "读档", "能力"].iter().any(|word| label.contains(word));
+                let readable = ["存档", "读档", "能力"]
+                    .iter()
+                    .any(|word| label.contains(word));
                 assert!(readable, "{kind:?} 的文案看不出是存档的事：{label}");
             }
         }
         // 文案还得两两不同：超时时状态行只说这一句，撞车了就没法从界面判断是哪个请求挂了。
         for (index, kind) in all.iter().enumerate() {
             for other in &all[index + 1..] {
-                assert_ne!(kind.label(), other.label(), "{kind:?} 和 {other:?} 的文案撞车了");
+                assert_ne!(
+                    kind.label(),
+                    other.label(),
+                    "{kind:?} 和 {other:?} 的文案撞车了"
+                );
             }
         }
     }
@@ -289,13 +313,29 @@ mod tests {
     /// 轻量类最长也就 1.5s）。
     #[test]
     fn 存档类的超时比轻量类宽() {
-        for kind in [RequestKind::Hello, RequestKind::SaveList, RequestKind::SavePut, RequestKind::SaveDelete, RequestKind::SaveActivate] {
+        for kind in [
+            RequestKind::Hello,
+            RequestKind::SaveList,
+            RequestKind::SavePut,
+            RequestKind::SaveDelete,
+            RequestKind::SaveActivate,
+        ] {
             assert!(kind.is_saves(), "{kind:?} 属于存档通道");
             assert_eq!(kind.timeout_ms(), SAVES_TIMEOUT_MS, "{kind:?}");
             assert_eq!(kind.max_attempts(), SAVES_ATTEMPTS, "{kind:?}");
-            assert!(kind.timeout_ms() > RequestKind::PackList.timeout_ms(), "存档必须比章节列表宽");
+            assert!(
+                kind.timeout_ms() > RequestKind::PackList.timeout_ms(),
+                "存档必须比章节列表宽"
+            );
         }
-        for kind in [RequestKind::Pending, RequestKind::PackList, RequestKind::Delete, RequestKind::ClearCache, RequestKind::StatsList] {
+        for kind in [
+            RequestKind::Pending,
+            RequestKind::PackList,
+            RequestKind::Delete,
+            RequestKind::ClearCache,
+            RequestKind::Ping,
+            RequestKind::StatsList,
+        ] {
             assert!(!kind.is_saves(), "{kind:?} 不是存档通道");
             assert_eq!(kind.timeout_ms(), QUICK_TIMEOUT_MS, "{kind:?}");
             assert_eq!(kind.max_attempts(), QUICK_ATTEMPTS, "{kind:?}");
@@ -303,16 +343,28 @@ mod tests {
         // 探测/轻量类不许比轻量档更慢：它们是「手环在不在」的探测，等久了没意义。
         assert!(QUICK_TIMEOUT_MS < SAVES_TIMEOUT_MS);
         // 每次都要发出去（含第一次），而且必须有上限 —— 不许变成无限循环。
-        assert!(QUICK_ATTEMPTS >= 2 && SAVES_ATTEMPTS >= 2, "至少要有一次重发兜底");
-        assert!(QUICK_ATTEMPTS <= 4 && SAVES_ATTEMPTS <= 4, "重发次数要有上限，不能无限循环");
+        assert!(
+            QUICK_ATTEMPTS >= 2 && SAVES_ATTEMPTS >= 2,
+            "至少要有一次重发兜底"
+        );
+        assert!(
+            QUICK_ATTEMPTS <= 4 && SAVES_ATTEMPTS <= 4,
+            "重发次数要有上限，不能无限循环"
+        );
     }
 
     /// 「紧跟一条回包之后」的延迟必须是正数：0 就等于还在消息回调里重入发送，
     /// 那正是实测丢了 61.5% 的那种发法。
     #[test]
     fn 收完回包之后顺手续拉要隔一拍() {
-        assert!(FOLLOWUP_DELAY_MS >= 100, "隔得太短等于没有隔，实测 <10ms 那一档丢了 61.5%");
-        assert!(FOLLOWUP_DELAY_MS < QUICK_TIMEOUT_MS, "顺手续拉的延迟要远小于首包超时，不然白等");
+        assert!(
+            FOLLOWUP_DELAY_MS >= 100,
+            "隔得太短等于没有隔，实测 <10ms 那一档丢了 61.5%"
+        );
+        assert!(
+            FOLLOWUP_DELAY_MS < QUICK_TIMEOUT_MS,
+            "顺手续拉的延迟要远小于首包超时，不然白等"
+        );
     }
 
     /// ② 迟到的回包仍按 id 匹配：**不匹配就不算销账，也绝不误判成超时**。
@@ -341,7 +393,11 @@ mod tests {
         slot.arm(pending(RequestKind::SaveList, "saves-1"));
         slot.arm(pending(RequestKind::PackList, "packs-2"));
         assert_eq!(slot.on_timeout("saves-1"), TimeoutAction::Ignore);
-        assert_eq!(slot.get().map(|request| request.id.as_str()), Some("packs-2"), "坑位已经是后发的那个了");
+        assert_eq!(
+            slot.get().map(|request| request.id.as_str()),
+            Some("packs-2"),
+            "坑位已经是后发的那个了"
+        );
         // 顶掉之后坑位主人还是新的那个，重试逻辑照旧。
         assert_eq!(slot.on_timeout("packs-2"), TimeoutAction::Retry);
         assert_eq!(slot.get().map(|request| request.attempts), Some(2));
@@ -364,7 +420,12 @@ mod tests {
             }
             assert!(retries < 10, "重发必须有上限");
         }
-        assert_eq!(retries, SAVES_ATTEMPTS as i32 - 1, "总共发 {SAVES_ATTEMPTS} 次 = 第一次 + {} 次重发", SAVES_ATTEMPTS - 1);
+        assert_eq!(
+            retries,
+            SAVES_ATTEMPTS as i32 - 1,
+            "总共发 {SAVES_ATTEMPTS} 次 = 第一次 + {} 次重发",
+            SAVES_ATTEMPTS - 1
+        );
         assert!(!slot.busy(), "放弃之后要把坑位让出来");
     }
 

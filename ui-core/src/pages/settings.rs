@@ -12,7 +12,9 @@ use super::super::actions;
 use super::super::glass::{empty, ghost_button, kv_grid, note, quiet_button, section, segmented};
 use super::super::human_bytes;
 use super::super::node::{Node, Tag, badge, label};
-use super::super::snapshot::{chunk_label, LogFilter, LogLine, Snapshot, CHUNK_OPTIONS};
+use super::super::snapshot::{
+    CHUNK_OPTIONS, LogFilter, LogLine, Snapshot, TransferMode, chunk_label,
+};
 use super::super::theme::*;
 
 const LOG_MAX_HEIGHT: u32 = 360;
@@ -30,45 +32,102 @@ pub fn render(snapshot: &Snapshot) -> Node {
         .child(about(snapshot))
 }
 
-/// 传输分片与协议参数。**分片档位只有这一个入口**。
+/// 传输模式与分片。激进档减少确认消息，但丢片要重发一整窗。
 fn chunk_settings(snapshot: &Snapshot) -> Node {
     let busy = snapshot.is_transferring();
+    let modes: Vec<(String, String, bool)> = TransferMode::ALL
+        .into_iter()
+        .map(|mode| {
+            (
+                mode.label().to_string(),
+                actions::mode_id(mode),
+                mode == snapshot.transfer_mode,
+            )
+        })
+        .collect();
     let items: Vec<(String, String, bool)> = CHUNK_OPTIONS
         .iter()
-        .map(|bytes| (chunk_label(*bytes), actions::chunk_id(*bytes), *bytes == snapshot.chunk_bytes))
+        .map(|bytes| {
+            (
+                chunk_label(*bytes),
+                actions::chunk_id(*bytes),
+                *bytes == snapshot.chunk_bytes,
+            )
+        })
         .collect();
     let limits = &snapshot.limits;
-
-    // 两栏并排时每格只有 ~170px：**值一定要短**，长了就会折成两行把小字挤乱。
+    let params = snapshot.transfer_mode.params();
     let grid = kv_grid(
         &[
-            ("请求超时", format!("{} ms", limits.request_timeout_ms)),
+            (
+                "确认节拍",
+                format!("{} 片 / {} ms", params.ack_every.max(1), params.ack_ms),
+            ),
+            (
+                "飞行窗口",
+                format!("{}→{} 片", params.initial_window, params.window_cap),
+            ),
+            (
+                "停滞判定",
+                format!("{:.1} 秒", params.stall_floor_ms as f64 / 1000.0),
+            ),
+            ("巡视间隔", format!("{} ms", limits.retry_delay_ms)),
             ("存档超时", format!("{} ms", limits.saves_timeout_ms)),
-            ("退避重试", format!("{} 次", limits.max_retries)),
-            ("重试间隔", format!("{} ms", limits.retry_delay_ms)),
-            ("初始窗口", limits.window_label()),
-            ("应用探测", limits.probe_label()),
             ("单章上限", human_bytes(limits.max_pack_bytes)),
         ],
         2,
     );
-
-    section("传输分片", Some(if busy { "传输中改不了".into() } else { "越大越快".into() }))
-        .child(segmented(&items, !busy, snapshot))
-        .child(grid)
+    let mode_note =
+        if snapshot.transfer_mode == TransferMode::Turbo || snapshot.turbo_blocked.is_empty() {
+            note(snapshot.transfer_mode.hint())
+        } else {
+            note(format!(
+                "{}（已按手环能力退回正常档：{}）",
+                TransferMode::Steady.hint(),
+                snapshot.turbo_blocked
+            ))
+        };
+    section(
+        "传输模式",
+        Some(if busy {
+            "传输中改不了".into()
+        } else {
+            "快了就要多担风险".into()
+        }),
+    )
+    .child(segmented(&modes, !busy, snapshot))
+    .child(mode_note)
+    .child(segmented(&items, !busy, snapshot))
+    .child(note("分片越大消息越少；丢片时需要重发的数据也更多。"))
+    .child(grid)
 }
 
 /// 行为开关。
 fn behavior(snapshot: &Snapshot) -> Node {
     let items = vec![
-        ("开启".to_string(), actions::AUTO_ON.to_string(), snapshot.auto_launch),
-        ("关闭".to_string(), actions::AUTO_OFF.to_string(), !snapshot.auto_launch),
+        (
+            "开启".to_string(),
+            actions::AUTO_ON.to_string(),
+            snapshot.auto_launch,
+        ),
+        (
+            "关闭".to_string(),
+            actions::AUTO_OFF.to_string(),
+            !snapshot.auto_launch,
+        ),
     ];
     let row = Node::new(Tag::Div)
         .full()
         .column()
         .gap(GAP_SM)
-        .child(label("连上后自动打开《甜蜜女友2》", SIZE_BODY, TEXT_MAIN).weight(500))
+        .child(
+            label(
+                "连上后自动打开《星光咖啡馆与死神之蝶》",
+                SIZE_BODY,
+                TEXT_MAIN,
+            )
+            .weight(500),
+        )
         .child(segmented(&items, true, snapshot));
 
     section("行为", None).child(row)
@@ -76,10 +135,21 @@ fn behavior(snapshot: &Snapshot) -> Node {
 
 /// 缓存。
 fn cache(snapshot: &Snapshot) -> Node {
-    let hint = format!("{} · {} 个文件", human_bytes(snapshot.cache_bytes), snapshot.cache_files);
+    let hint = format!(
+        "{} · {} 个文件",
+        human_bytes(snapshot.cache_bytes),
+        snapshot.cache_files
+    );
     section("未完成缓存", Some(hint))
-        .child(note("断点续传要用到它；清掉之后，没传完的章节只能从头再传。"))
-        .child(ghost_button("清理未完成缓存", actions::CLEAR_CACHE, snapshot.cache_files > 0, snapshot))
+        .child(note(
+            "断点续传要用到它；清掉之后，没传完的章节只能从头再传。",
+        ))
+        .child(ghost_button(
+            "清理未完成缓存",
+            actions::CLEAR_CACHE,
+            snapshot.cache_files > 0,
+            snapshot,
+        ))
 }
 
 /// 设备详情。**只摆事实，不放连接 / 打开游戏按钮**（那在任务条的状态区）。
@@ -89,7 +159,11 @@ fn device(snapshot: &Snapshot) -> Node {
     } else {
         snapshot.device.name.clone()
     };
-    let addr = if snapshot.device.addr.is_empty() { "—".to_string() } else { snapshot.device.addr.clone() };
+    let addr = if snapshot.device.addr.is_empty() {
+        "—".to_string()
+    } else {
+        snapshot.device.addr.clone()
+    };
     let band = if snapshot.band_version.is_empty() {
         "未知".to_string()
     } else {
@@ -100,7 +174,12 @@ fn device(snapshot: &Snapshot) -> Node {
         None => "未协商".to_string(),
     };
     let grid = kv_grid(
-        &[("设备", name), ("地址", addr), ("手环端版本", band), ("存档协议", protocol)],
+        &[
+            ("设备", name),
+            ("地址", addr),
+            ("手环端版本", band),
+            ("存档协议", protocol),
+        ],
         2,
     );
 
@@ -118,9 +197,18 @@ fn logs(snapshot: &Snapshot) -> Node {
         format!("{} 行", lines.len())
     };
 
-    let mut list = Node::new(Tag::Scroll).full().scroll("y").maxh(LOG_MAX_HEIGHT).column().gap(4);
+    let mut list = Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(LOG_MAX_HEIGHT)
+        .column()
+        .gap(4);
     if lines.is_empty() {
-        list = list.child(empty(if snapshot.logs.is_empty() { "还没有日志" } else { "当前筛选下没有日志" }));
+        list = list.child(empty(if snapshot.logs.is_empty() {
+            "还没有日志"
+        } else {
+            "当前筛选下没有日志"
+        }));
     } else {
         for line in &lines {
             list = list.child(log_row(line));
@@ -130,7 +218,11 @@ fn logs(snapshot: &Snapshot) -> Node {
     section("运行日志", Some(hint))
         .child(log_controls(snapshot))
         .child(list)
-        .child(label("只留最近一段。出问题时把这一页截图发给作者，比复述状态行管用。", SIZE_TINY, TEXT_DIM))
+        .child(label(
+            "只留最近一段。出问题时把这一页截图发给作者，比复述状态行管用。",
+            SIZE_TINY,
+            TEXT_DIM,
+        ))
 }
 
 /// 级别筛选 + 清空。
@@ -143,8 +235,16 @@ fn log_controls(snapshot: &Snapshot) -> Node {
                 LogFilter::Warn => snapshot.log_warns,
                 LogFilter::Error => snapshot.log_errors,
             };
-            let text = if count > 0 { format!("{} {count}", filter.label()) } else { filter.label().to_string() };
-            (text, actions::log_filter_id(filter), snapshot.log_filter == filter)
+            let text = if count > 0 {
+                format!("{} {count}", filter.label())
+            } else {
+                filter.label().to_string()
+            };
+            (
+                text,
+                actions::log_filter_id(filter),
+                snapshot.log_filter == filter,
+            )
         })
         .collect();
 
@@ -155,7 +255,12 @@ fn log_controls(snapshot: &Snapshot) -> Node {
         .justify("between")
         .gap(GAP)
         .child(segmented(&items, true, snapshot))
-        .child(quiet_button("清空", actions::LOG_CLEAR, !snapshot.logs.is_empty(), snapshot))
+        .child(quiet_button(
+            "清空",
+            actions::LOG_CLEAR,
+            !snapshot.logs.is_empty(),
+            snapshot,
+        ))
 }
 
 /// 一行日志：级别标签 + 原文。
@@ -168,8 +273,16 @@ fn log_row(line: &LogLine) -> Node {
         .pad(8)
         .radius(10)
         .bg(SURFACE_SOFT)
-        .child(badge(line.level.label(), line.level.color(), "rgba(255,255,255,0.07)"))
-        .child(label(&line.text, SIZE_TINY, line.level.color()).grow(1.0).prop("word-break", "break-word"))
+        .child(badge(
+            line.level.label(),
+            line.level.color(),
+            "rgba(255,255,255,0.07)",
+        ))
+        .child(
+            label(&line.text, SIZE_TINY, line.level.color())
+                .grow(1.0)
+                .prop("word-break", "break-word"),
+        )
 }
 
 /// 关于。
@@ -206,14 +319,27 @@ mod tests {
         snapshot.page = Page::Settings;
         let tree = render(&snapshot);
         let texts = tree.texts();
-        for text in ["传输分片", "行为", "未完成缓存", "设备与连接", "运行日志", "关于"] {
+        for text in [
+            "传输模式",
+            "行为",
+            "未完成缓存",
+            "设备与连接",
+            "运行日志",
+            "关于",
+        ] {
             assert!(texts.contains(&text), "设置页缺少「{text}」：{texts:?}");
         }
         assert!(!texts.iter().any(|text| text.contains("自检")), "{texts:?}");
         assert!(!texts.iter().any(|text| text.contains("临时")), "{texts:?}");
         // 连接 / 打开游戏不在这一页（单一出口）。
-        assert!(tree.find(|node| node.get("on.click") == Some("connect")).is_empty());
-        assert!(tree.find(|node| node.get("on.click") == Some("launch")).is_empty());
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("connect"))
+                .is_empty()
+        );
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("launch"))
+                .is_empty()
+        );
     }
 
     /// 分片档位只有设置页这一个入口；协议参数也钉在这里。
@@ -225,10 +351,18 @@ mod tests {
         let texts = tree.texts();
         for option in CHUNK_OPTIONS {
             let id = actions::chunk_id(option);
-            assert_eq!(tree.find(|node| node.get("on.click") == Some(id.as_str())).len(), 1, "{id} 应该恰好一个入口");
+            assert_eq!(
+                tree.find(|node| node.get("on.click") == Some(id.as_str()))
+                    .len(),
+                1,
+                "{id} 应该恰好一个入口"
+            );
         }
-        for value in ["1000 ms", "1500 ms", "12 次"] {
-            assert!(texts.iter().any(|text| text.contains(value)), "缺参数 {value}：{texts:?}");
+        for value in ["4 片 / 90 ms", "6→10 片", "1.5 秒", "60 ms"] {
+            assert!(
+                texts.iter().any(|text| text.contains(value)),
+                "缺参数 {value}：{texts:?}"
+            );
         }
     }
 }

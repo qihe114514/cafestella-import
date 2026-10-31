@@ -1,0 +1,236 @@
+{
+ "generatedAt": 1791214705,
+ "packs": [
+  {
+   "number": 0,
+   "id": "公共资源",
+   "title": "公共资源 · 背景与立绘",
+   "file": "p00.pack",
+   "bytes": 2731154,
+   "files": 503,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 1,
+   "id": "共通线",
+   "title": "共通线 · 本章资源",
+   "file": "p01.pack",
+   "bytes": 141405,
+   "files": 41,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 2,
+   "id": "栞那线",
+   "title": "栞那线 · 本章资源",
+   "file": "p02.pack",
+   "bytes": 319420,
+   "files": 40,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 3,
+   "id": "夏目线",
+   "title": "夏目线 · 本章资源",
+   "file": "p03.pack",
+   "bytes": 253965,
+   "files": 26,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 4,
+   "id": "墨染希线",
+   "title": "墨染希线 · 本章资源",
+   "file": "p04.pack",
+   "bytes": 236815,
+   "files": 34,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 5,
+   "id": "愛衣线",
+   "title": "愛衣线 · 本章资源",
+   "file": "p05.pack",
+   "bytes": 209740,
+   "files": 39,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 6,
+   "id": "涼音线",
+   "title": "涼音线 · 本章资源",
+   "file": "p06.pack",
+   "bytes": 81605,
+   "files": 31,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 7,
+   "id": "事件CG·栞那线",
+   "title": "事件CG·栞那线 · 本章资源",
+   "file": "p07.pack",
+   "bytes": 1501107,
+   "files": 99,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 8,
+   "id": "事件CG·夏目线",
+   "title": "事件CG·夏目线 · 本章资源",
+   "file": "p08.pack",
+   "bytes": 1267969,
+   "files": 83,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 9,
+   "id": "事件CG·墨染希线",
+   "title": "事件CG·墨染希线 · 本章资源",
+   "file": "p09.pack",
+   "bytes": 680100,
+   "files": 48,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 10,
+   "id": "事件CG·愛衣线",
+   "title": "事件CG·愛衣线 · 本章资源",
+   "file": "p10.pack",
+   "bytes": 829498,
+   "files": 56,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 11,
+   "id": "事件CG·涼音线",
+   "title": "事件CG·涼音线 · 本章资源",
+   "file": "p11.pack",
+   "bytes": 153310,
+   "files": 10,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 12,
+   "id": "事件CG·共通线",
+   "title": "事件CG·共通线 · 本章资源",
+   "file": "p12.pack",
+   "bytes": 184952,
+   "files": 14,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 13,
+   "id": "其他CG",
+   "title": "其他CG · 本章资源",
+   "file": "p13.pack",
+   "bytes": 263823,
+   "files": 22,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 14,
+   "id": "SD·共通线",
+   "title": "SD·共通线 · 本章资源",
+   "file": "p14.pack",
+   "bytes": 1968940,
+   "files": 117,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 15,
+   "id": "SD·栞那线",
+   "title": "SD·栞那线 · 本章资源",
+   "file": "p15.pack",
+   "bytes": 554523,
+   "files": 35,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 16,
+   "id": "SD·夏目线",
+   "title": "SD·夏目线 · 本章资源",
+   "file": "p16.pack",
+   "bytes": 1351029,
+   "files": 79,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 17,
+   "id": "SD·墨染希线",
+   "title": "SD·墨染希线 · 本章资源",
+   "file": "p17.pack",
+   "bytes": 348772,
+   "files": 24,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 18,
+   "id": "SD·愛衣线",
+   "title": "SD·愛衣线 · 本章资源",
+   "file": "p18.pack",
+   "bytes": 870884,
+   "files": 53,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 19,
+   "id": "SD·涼音线",
+   "title": "SD·涼音线 · 本章资源",
+   "file": "p19.pack",
+   "bytes": 45860,
+   "files": 3,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  },
+  {
+   "number": 20,
+   "id": "成人向CG",
+   "title": "成人向CG · 本章资源",
+   "file": "p20.pack",
+   "bytes": 14661176,
+   "files": 1030,
+   "minutes": 0,
+   "scenes": 0,
+   "dialogues": 0
+  }
+ ]
+}

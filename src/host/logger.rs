@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use amakano2_ui::{LogLevel, LogLine};
+use cafestella_ui::{LogLevel, LogLine};
 
 /// 内存里保留的日志行数。
 pub const LOG_CAPACITY: usize = 240;
@@ -76,7 +76,7 @@ pub fn ingest(chunk: &str) {
 }
 
 fn push_line(store: &mut LogStore, line: &str) {
-    let text = line.trim_start_matches("[Amakano2 Import] ").trim();
+    let text = line.trim_start_matches("[Cafestella Import] ").trim();
     if text.is_empty() {
         return;
     }
@@ -89,7 +89,10 @@ fn push_line(store: &mut LogStore, line: &str) {
     if store.lines.len() == LOG_CAPACITY {
         store.lines.pop_front();
     }
-    store.lines.push_back(LogLine { level, text: text.to_string() });
+    store.lines.push_back(LogLine {
+        level,
+        text: text.to_string(),
+    });
 }
 
 /// 写入器：先落 stdout（保留原本的宿主控制台行为），再进环形缓冲。
@@ -98,7 +101,7 @@ struct Sink;
 impl Write for Sink {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"[Amakano2 Import] ");
+        let _ = stdout.write_all(b"[Cafestella Import] ");
         stdout.write_all(buffer)?;
         ingest(&String::from_utf8_lossy(buffer));
         Ok(buffer.len())
@@ -116,7 +119,11 @@ pub fn init() {
         return;
     }
     let layer = fmt::layer().with_ansi(false).with_writer(|| Sink).compact();
-    if tracing_subscriber::registry().with(layer).try_init().is_ok() {
+    if tracing_subscriber::registry()
+        .with(layer)
+        .try_init()
+        .is_ok()
+    {
         let _ = INITIALIZED.set(());
     }
 }
@@ -162,7 +169,7 @@ mod tests {
     #[test]
     fn strips_own_prefix_and_ignores_blank_lines() {
         clear();
-        ingest("[Amakano2 Import]  INFO 有前缀\n\n   \n");
+        ingest("[Cafestella Import]  INFO 有前缀\n\n   \n");
         let lines = snapshot();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "INFO 有前缀");

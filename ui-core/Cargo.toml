@@ -1,8 +1,8 @@
 [package]
-name = "amakano2-ui"
-version = "2.0.0"
+name = "cafestella-ui"
+version = "3.2.1"
 edition = "2024"
-description = "甜蜜女友2 导入插件的界面树（与宿主无关）"
+description = "星光咖啡馆与死神之蝶 导入插件的界面树（与宿主无关）"
 
 [dependencies]
 base64 = "0.22"
@@ -12,5 +12,5 @@ serde_json = "1"
 tracing = "0.1"
 
 [lib]
-name = "amakano2_ui"
+name = "cafestella_ui"
 path = "src/lib.rs"

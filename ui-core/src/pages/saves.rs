@@ -14,8 +14,8 @@ use super::super::glass::{
 };
 use super::super::node::{Node, Tag, badge, label};
 use super::super::snapshot::{
-    SaveSlotView, Snapshot, StatusKind, auto_save_row, manual_save_count, missing_save_count,
-    MAX_SLOTS,
+    MAX_SLOTS, SaveSlotView, Snapshot, StatusKind, auto_save_row, manual_save_count,
+    missing_save_count,
 };
 use super::super::theme::*;
 
@@ -31,10 +31,15 @@ pub fn render(snapshot: &Snapshot) -> Node {
     // 1.x 旧代：这张卡**替代**「存档通道不可用」卡 —— 它的信息更具体（哪一版、怎么办），
     // 两张同时挂只会让用户读两遍同一个事实。
     if snapshot.band_game_legacy {
-        page = page.child(error_card("游戏版本过旧", &snapshot.band_game_legacy_hint(), &snapshot.band_game_legacy_action()));
+        page = page.child(error_card(
+            "游戏版本过旧",
+            &snapshot.band_game_legacy_hint(),
+            &snapshot.band_game_legacy_action(),
+        ));
     } else if let Some((conclusion, action)) = snapshot.saves_blocked_notice() {
         page = page.child(error_card("存档通道不可用", &conclusion, &action));
     }
+    page = page.child(cloud_card(snapshot));
     page = page.child(auto_card(snapshot, &rows));
     page = page.child(slot_list(snapshot, &rows));
     page = page.child(footer(snapshot, &rows));
@@ -45,7 +50,7 @@ pub fn render(snapshot: &Snapshot) -> Node {
 ///
 /// 用户实机截图里这张卡把同一件事说了两遍：插件写进 `saves_error` 的失败原因
 /// （「…装了带存档同步的新版 RPK 再试」）和界面自己的结论（「…手环侧没有回应
-/// amakano.app.hello」）几乎一模一样，还一红一黄两种警示色。现在：
+/// stella.app.hello」）几乎一模一样，还一红一黄两种警示色。现在：
 /// - **结论只有一处**（`Snapshot::saves_blocked_hint`，插件侧只置 `saves_unsupported` 状态位）；
 /// - 第二句只讲**下一步怎么办**，不再重复结论里的判断；
 /// - 警示色只有标题这一种（`BAD`），正文两行按本页其它卡片的层级来（正文 `TEXT_SUB` / 说明 `TEXT_DIM`）。
@@ -61,6 +66,64 @@ fn error_card(title: &str, conclusion: &str, action: &str) -> Node {
         card = card.child(label(action, SIZE_TINY, TEXT_DIM));
     }
     card
+}
+
+/// AstroBox 账号与 QQ 绑定的云同步状态卡。沿用本页现有 section 与按钮样式。
+fn cloud_card(snapshot: &Snapshot) -> Node {
+    let (title, kind) = match snapshot.cloud_phase.as_str() {
+        "synced" => ("云存档已同步", StatusKind::Good),
+        "syncing" | "applying" => ("正在同步云存档", StatusKind::Info),
+        "unbound" | "waiting-binding" => ("等待 QQ 绑定", StatusKind::Warn),
+        "failed" | "offline" => ("云同步暂未完成", StatusKind::Warn),
+        "signed-out" | "unconfigured" => ("云存档尚未配置", StatusKind::Warn),
+        _ => ("AstroBox 云存档", StatusKind::Info),
+    };
+    let account = if snapshot.cloud_qq.is_empty() {
+        snapshot.cloud_account_name.clone()
+    } else {
+        format!("{} · QQ {}", snapshot.cloud_account_name, snapshot.cloud_qq)
+    };
+    let mut card = section(title, Some(account)).child(label(
+        snapshot.cloud_detail.clone(),
+        SIZE_SMALL,
+        kind.color(),
+    ));
+    if !snapshot.cloud_code.is_empty() && matches!(snapshot.cloud_phase.as_str(), "waiting-binding")
+    {
+        card = card
+            .child(label(snapshot.cloud_code.clone(), SIZE_H2, TEXT_MAIN).weight(600))
+            .child(label(
+                format!(
+                    "有效期至 {}；发送后点「检查绑定」",
+                    snapshot.cloud_expires_at
+                ),
+                SIZE_TINY,
+                TEXT_DIM,
+            ));
+    }
+    let mut buttons = Node::new(Tag::Div).row().gap(GAP_SM);
+    if matches!(snapshot.cloud_phase.as_str(), "unbound" | "waiting-binding") {
+        buttons = buttons
+            .child(primary_button(
+                "生成绑定码",
+                actions::CLOUD_BINDING_CODE,
+                true,
+                snapshot,
+            ))
+            .child(quiet_button(
+                "检查绑定",
+                actions::CLOUD_SESSION,
+                true,
+                snapshot,
+            ));
+    } else {
+        buttons = buttons.child(accent_chip("立即同步", actions::CLOUD_SYNC, true, snapshot));
+    }
+    card.child(buttons).child(label(
+        "云同步失败不影响手环本地游戏、章节包推送和手动导入导出。",
+        SIZE_TINY,
+        TEXT_DIM,
+    ))
 }
 
 /// 自动存档（断点续读）+ 槽位统计。
@@ -81,11 +144,18 @@ fn auto_card(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
         ("可以读档", StatusKind::Good)
     };
 
-    let mut card = section("存档管理", Some(format!("{manual} / {MAX_SLOTS} 槽 · {}", state.0)));
+    let mut card = section(
+        "存档管理",
+        Some(format!("{manual} / {MAX_SLOTS} 槽 · {}", state.0)),
+    );
 
     match auto_save_row(rows) {
         Some(save) => card = card.child(slot_row(snapshot, save, "自动存档")),
-        None => card = card.child(empty("还没有自动存档。在游戏里读到新的对白，手环会自己写一份。")),
+        None => {
+            card = card.child(empty(
+                "还没有自动存档。在游戏里读到新的对白，手环会自己写一份。",
+            ))
+        }
     }
     if !snapshot.saves_notice.is_empty() {
         card = card.child(label(snapshot.saves_notice.clone(), SIZE_TINY, TEXT_SUB));
@@ -122,8 +192,12 @@ fn slot_list(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
         ));
     }
 
-    let mut container =
-        Node::new(Tag::Scroll).full().scroll("y").maxh(LIST_MAX_HEIGHT).column().gap(6);
+    let mut container = Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(LIST_MAX_HEIGHT)
+        .column()
+        .gap(6);
     for save in slots {
         container = container.child(slot_row(snapshot, save, &save.title()));
     }
@@ -159,8 +233,16 @@ fn slot_row(snapshot: &Snapshot, save: &SaveSlotView, title: &str) -> Node {
         .grow(1.0)
         .minw(150)
         .child(title_row)
-        .child(label(save.chapter.clone(), SIZE_SMALL, if save.missing { WARN } else { TEXT_SUB }))
-        .child(label(format!("{} · {}", save.scene_label(), save.time_label()), SIZE_TINY, TEXT_DIM));
+        .child(label(
+            save.chapter.clone(),
+            SIZE_SMALL,
+            if save.missing { WARN } else { TEXT_SUB },
+        ))
+        .child(label(
+            format!("{} · {}", save.scene_label(), save.time_label()),
+            SIZE_TINY,
+            TEXT_DIM,
+        ));
 
     // 自动存档没有「读档」这一步（它本来就是继续阅读的进度），只留删除与本行说明；
     // 手动槽的「读档」在章节没装时禁用（禁用的按钮**不挂任何事件**，不会骗人）。
@@ -168,22 +250,47 @@ fn slot_row(snapshot: &Snapshot, save: &SaveSlotView, title: &str) -> Node {
         Node::new(Tag::Div)
             .row()
             .gap(GAP_SM)
-            .child(danger_button("确认删除", &actions::save_confirm_id(save.slot), true, snapshot))
-            .child(quiet_button("取消", actions::SAVES_CANCEL_DELETE, true, snapshot))
+            .child(danger_button(
+                "确认删除",
+                &actions::save_confirm_id(save.slot),
+                true,
+                snapshot,
+            ))
+            .child(quiet_button(
+                "取消",
+                actions::SAVES_CANCEL_DELETE,
+                true,
+                snapshot,
+            ))
     } else if save.is_auto() {
         Node::new(Tag::Div)
             .row()
             .align("center")
             .gap(GAP_SM)
             .child(badge("继续阅读用", TEXT_SUB, INFO_BG))
-            .child(quiet_button("删除", &actions::save_delete_id(save.slot), true, snapshot))
+            .child(quiet_button(
+                "删除",
+                &actions::save_delete_id(save.slot),
+                true,
+                snapshot,
+            ))
     } else {
         Node::new(Tag::Div)
             .row()
             .align("center")
             .gap(GAP_SM)
-            .child(accent_chip("读档", &actions::save_load_id(save.slot), save.readable(), snapshot))
-            .child(quiet_button("删除", &actions::save_delete_id(save.slot), true, snapshot))
+            .child(accent_chip(
+                "读档",
+                &actions::save_load_id(save.slot),
+                save.readable(),
+                snapshot,
+            ))
+            .child(quiet_button(
+                "删除",
+                &actions::save_delete_id(save.slot),
+                true,
+                snapshot,
+            ))
     };
 
     // 先绑定再传引用：`if` 分支里的临时值活不过整条链。
@@ -201,7 +308,11 @@ fn slot_row(snapshot: &Snapshot, save: &SaveSlotView, title: &str) -> Node {
         .gap(GAP_SM)
         .pad(10)
         .radius(ROW_RADIUS)
-        .bg(if on || confirming { SURFACE_STRONG } else { SURFACE_SOFT })
+        .bg(if on || confirming {
+            SURFACE_STRONG
+        } else {
+            SURFACE_SOFT
+        })
         .border(1, &border_color)
         .transition(TRANSITION)
         .hover(&hover_key(&row_id))
@@ -221,31 +332,32 @@ fn footer(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
     let ready = snapshot.saves_ready();
     let has_saves = !rows.is_empty();
 
-    let buttons = Node::new(Tag::Scroll)
-        .full()
-        .row()
-        .scroll("x")
-        .child(
-            Node::new(Tag::Div)
-                .row()
-                .gap(GAP_SM)
-                .child(primary_button(
-                    "导出到剪贴板",
-                    actions::SAVES_EXPORT,
-                    ready && has_saves,
-                    snapshot,
-                ))
-                // 导入在 1.x 旧代上必须禁用：写进去的是 2.0 的存档结构，
-                // 旧版游戏读不懂，轻则存档列表花脸、重则连累它自己的写档。
-                // 导出保留 —— 卸载前把旧存档捞一份到剪贴板，是用户仅剩的后悔药。
-                .child(ghost_button(
-                    "从剪贴板导入",
-                    actions::SAVES_IMPORT,
-                    ready && !snapshot.band_game_legacy,
-                    snapshot,
-                ))
-                .child(ghost_button("刷新", actions::SAVES_REFRESH, ready, snapshot)),
-        );
+    let buttons = Node::new(Tag::Scroll).full().row().scroll("x").child(
+        Node::new(Tag::Div)
+            .row()
+            .gap(GAP_SM)
+            .child(primary_button(
+                "导出到剪贴板",
+                actions::SAVES_EXPORT,
+                ready && has_saves,
+                snapshot,
+            ))
+            // 导入在 1.x 旧代上必须禁用：写进去的是 2.0 的存档结构，
+            // 旧版游戏读不懂，轻则存档列表花脸、重则连累它自己的写档。
+            // 导出保留 —— 卸载前把旧存档捞一份到剪贴板，是用户仅剩的后悔药。
+            .child(ghost_button(
+                "从剪贴板导入",
+                actions::SAVES_IMPORT,
+                ready && !snapshot.band_game_legacy,
+                snapshot,
+            ))
+            .child(ghost_button(
+                "刷新",
+                actions::SAVES_REFRESH,
+                ready,
+                snapshot,
+            )),
+    );
 
     let mut card = section("复制 / 粘贴（剪贴板）", None)
         .child(buttons)
@@ -273,7 +385,11 @@ fn footer(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
                 done.slots,
                 done.bytes.div_ceil(1024),
                 done.bytes,
-                if done.verified { "，已读回核对" } else { "，未能读回核对" }
+                if done.verified {
+                    "，已读回核对"
+                } else {
+                    "，未能读回核对"
+                }
             ),
             SIZE_TINY,
             if done.verified { OK } else { WARN },
@@ -335,9 +451,16 @@ mod tests {
         let texts = tree.texts();
 
         assert!(texts.contains(&"自动存档"), "要有自动存档行");
-        assert!(texts.contains(&"存档 1") && texts.contains(&"存档 2"), "两条手动槽都要在");
+        assert!(
+            texts.contains(&"存档 1") && texts.contains(&"存档 2"),
+            "两条手动槽都要在"
+        );
         // 导出/导入改走剪贴板之后，按钮文案要说清「剪贴板」这件事。
-        assert!(texts.contains(&"导出到剪贴板") && texts.contains(&"从剪贴板导入") && texts.contains(&"刷新"));
+        assert!(
+            texts.contains(&"导出到剪贴板")
+                && texts.contains(&"从剪贴板导入")
+                && texts.contains(&"刷新")
+        );
         // 剪贴板按钮行要包在**横向滚动区**里：三个按钮在 400px 窗口放不下，
         // 没有滚动区时最右边的「刷新」被直接裁掉（v2 预览截图实测）。
         let scrolls = tree.find(|node| node.tag == Tag::Scroll && node.get("scroll") == Some("x"));
@@ -345,16 +468,29 @@ mod tests {
             scrolls.iter().any(|area| area.texts().contains(&"刷新")),
             "剪贴板按钮行缺少横向滚动兜底"
         );
-        assert!(!texts.iter().any(|text| text.contains("导出存档")), "旧文案「导出存档…」不许回来");
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-export")).len(), 1);
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-import")).len(), 1);
+        assert!(
+            !texts.iter().any(|text| text.contains("导出存档")),
+            "旧文案「导出存档…」不许回来"
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-export"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-import"))
+                .len(),
+            1
+        );
         // 卡片里要有一行说明：怎么保存、怎么恢复。
         assert!(
             texts.iter().any(|text| text.contains("粘到备忘录")),
             "缺少「怎么保存」的说明：{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text.contains("按「写档时间」并入手环")),
+            texts
+                .iter()
+                .any(|text| text.contains("按「写档时间」并入手环")),
             "缺少「怎么恢复」的说明：{texts:?}"
         );
 
@@ -367,25 +503,40 @@ mod tests {
             );
         }
         assert!(
-            tree.find(|node| node.get("on.click") == Some("save-delete-ok:0")).is_empty(),
+            tree.find(|node| node.get("on.click") == Some("save-delete-ok:0"))
+                .is_empty(),
             "没点删除之前不该出现「确认删除」"
         );
         // 自动存档没有「读档」（它本身就是继续阅读的进度），这点要在界面上说清楚。
-        assert!(tree.find(|node| node.get("on.click") == Some("save-load:auto")).is_empty());
-        assert!(texts.contains(&"继续阅读用"), "自动存档那一行要说明它的用途");
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-load:auto"))
+                .is_empty()
+        );
+        assert!(
+            texts.contains(&"继续阅读用"),
+            "自动存档那一行要说明它的用途"
+        );
     }
 
     #[test]
     fn export_result_shows_the_envelope_size_and_read_back_state() {
         // 导出之后卡片里要多一行结果：槽位数 + KB + 精确字节数（用户靠它确认剪贴板里是一整份）。
         let find_line = |tree: &Node| -> Option<String> {
-            tree.find(|node| node.text.as_deref().is_some_and(|text| text.starts_with("上次导出：")))
-                .first()
-                .and_then(|node| node.text.clone())
+            tree.find(|node| {
+                node.text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("上次导出："))
+            })
+            .first()
+            .and_then(|node| node.text.clone())
         };
 
         let mut snapshot = page_with_saves();
-        snapshot.save_export = Some(SaveExportView { bytes: 6_412, slots: 3, verified: true });
+        snapshot.save_export = Some(SaveExportView {
+            bytes: 6_412,
+            slots: 3,
+            verified: true,
+        });
         let tree = render(&snapshot);
         let line = find_line(&tree).expect("导出之后要有一行结果");
         assert!(line.contains("3 个存档"), "{line}");
@@ -394,7 +545,11 @@ mod tests {
         assert!(line.contains("已读回核对"), "{line}");
 
         // 读回核对失败不是导出失败，但界面要照实说，而且不该显示成「成功」的绿色。
-        snapshot.save_export = Some(SaveExportView { bytes: 6_412, slots: 3, verified: false });
+        snapshot.save_export = Some(SaveExportView {
+            bytes: 6_412,
+            slots: 3,
+            verified: false,
+        });
         let tree = render(&snapshot);
         let line = find_line(&tree).expect("导出之后要有一行结果");
         assert!(line.contains("未能读回核对"), "{line}");
@@ -408,7 +563,10 @@ mod tests {
         // 还没导出过就不该出现这一行（空文本节点另有全局守护用例）。
         let fresh = page_with_saves();
         assert!(fresh.save_export.is_none());
-        assert!(find_line(&render(&fresh)).is_none(), "没导出过就不该有「上次导出」这一行");
+        assert!(
+            find_line(&render(&fresh)).is_none(),
+            "没导出过就不该有「上次导出」这一行"
+        );
     }
 
     #[test]
@@ -416,19 +574,36 @@ mod tests {
         let mut snapshot = page_with_saves();
         // 界面上的那句话由 `SaveImportView::notice()` 一处生成，插件侧直接用。
         assert_eq!(
-            SaveImportView { incoming: 5, duplicates: 2, existing: 3 }.notice(),
+            SaveImportView {
+                incoming: 5,
+                duplicates: 2,
+                existing: 3
+            }
+            .notice(),
             "导入 3 个存档，跳过 2 个重复（手环上现在有 6 条）"
         );
         // 全是重复时写进去 0 条，也不能报负数或「导入 5 个」。
         assert_eq!(
-            SaveImportView { incoming: 2, duplicates: 2, existing: 4 }.notice(),
+            SaveImportView {
+                incoming: 2,
+                duplicates: 2,
+                existing: 4
+            }
+            .notice(),
             "导入 0 个存档，跳过 2 个重复（手环上现在有 4 条）"
         );
         // 界面照实显示插件给的那句话（它同时也写进状态行）。
-        snapshot.saves_notice = SaveImportView { incoming: 5, duplicates: 2, existing: 3 }.notice();
+        snapshot.saves_notice = SaveImportView {
+            incoming: 5,
+            duplicates: 2,
+            existing: 3,
+        }
+        .notice();
         let tree = render(&snapshot);
         assert!(
-            tree.texts().iter().any(|text| text.contains("导入 3 个存档，跳过 2 个重复")),
+            tree.texts()
+                .iter()
+                .any(|text| text.contains("导入 3 个存档，跳过 2 个重复")),
             "{:?}",
             tree.texts()
         );
@@ -444,7 +619,10 @@ mod tests {
             tree.texts()
         );
         // 未安装那一槽的「读档」必须禁用，且**不挂任何点击事件**（禁用的按钮看起来才不骗人）。
-        assert!(tree.find(|node| node.get("on.click") == Some("save-load:1")).is_empty());
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-load:1"))
+                .is_empty()
+        );
         let disabled = tree
             .find(|node| node.text.as_deref() == Some("读档") && node.has("disabled"))
             .len();
@@ -460,14 +638,36 @@ mod tests {
         snapshot.confirm_delete_save = Some("1".into());
         let tree = render(&snapshot);
         // 被确认的那一行：换成「确认删除 / 取消」，原来的「删除」不再出现（免得又点一次）。
-        assert!(tree.find(|node| node.get("on.click") == Some("save-delete:1")).is_empty());
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-delete-ok:1")).len(), 1);
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-cancel")).len(), 1);
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-delete:1"))
+                .is_empty()
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-delete-ok:1"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-cancel"))
+                .len(),
+            1
+        );
         // 确认行里不再有「读档」（这一行现在只有一件事要做）。
-        assert!(tree.find(|node| node.get("on.click") == Some("save-load:1")).is_empty());
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-load:1"))
+                .is_empty()
+        );
         // 没被确认的那一槽仍然是普通「删除」。
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-delete-ok:0")).len(), 0);
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-delete:0")).len(), 1);
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-delete-ok:0"))
+                .len(),
+            0
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-delete:0"))
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -481,16 +681,42 @@ mod tests {
         snapshot.band_version = "1.6.3".into();
         let tree = render(&snapshot);
         let texts = tree.texts();
-        assert!(texts.iter().any(|t| t.contains("游戏版本过旧")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.contains("1.x 旧版（v1.6.3）")), "版本号要说出来：{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("游戏版本过旧")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("1.x 旧版（v1.6.3）")),
+            "版本号要说出来：{texts:?}"
+        );
         assert!(texts.iter().any(|t| t.contains("卸载")), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("存档通道不可用")), "{texts:?}");
-        assert!(tree.find(|node| node.get("on.click") == Some("save-import")).is_empty(), "导入该禁用");
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-export")).len(), 1, "导出保留");
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-refresh")).len(), 1, "刷新保留");
+        assert!(
+            !texts.iter().any(|t| t.contains("存档通道不可用")),
+            "{texts:?}"
+        );
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-import"))
+                .is_empty(),
+            "导入该禁用"
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-export"))
+                .len(),
+            1,
+            "导出保留"
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-refresh"))
+                .len(),
+            1,
+            "刷新保留"
+        );
         // 夹具里有多条存档的章节没装，但旧代下**不许**再教「去推送页同步那一章」——
         // 同步入口正被拦着，那句话与上面的卡互相打架。
-        assert!(!texts.iter().any(|t| t.contains("先在「推送」页同步那一章")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("先在「推送」页同步那一章")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -501,15 +727,25 @@ mod tests {
         snapshot.saves_error = "读取存档超时".into();
         let tree = render(&snapshot);
         let texts = tree.texts();
-        assert!(texts.iter().any(|text| text.contains("手环端应用版本过旧")), "缺人话：{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("手环端应用版本过旧")),
+            "缺人话：{texts:?}"
+        );
         assert!(texts.iter().any(|text| text.contains("更新后才能管理存档")));
         assert!(snapshot.saves_blocked_hint().contains("版本过旧"));
         // 通道被版本卡住时，插件记下的那次失败原因（这里是「读取存档超时」）**不再单独渲染**：
         // 它与结论是同一件事，渲染出来就是用户截图里那两句几乎一样的提示。
-        assert!(!texts.iter().any(|text| text.contains("读取存档超时")), "同一件事只说一次：{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("读取存档超时")),
+            "同一件事只说一次：{texts:?}"
+        );
         // 三个动作全禁用（没有协议就没法谈）。
         for action in ["save-export", "save-import", "save-refresh"] {
-            assert!(tree.find(|node| node.get("on.click") == Some(action)).is_empty(), "{action} 该禁用");
+            assert!(
+                tree.find(|node| node.get("on.click") == Some(action))
+                    .is_empty(),
+                "{action} 该禁用"
+            );
         }
     }
 
@@ -517,36 +753,54 @@ mod tests {
     fn blocked_card_renders_one_conclusion_and_one_next_step() {
         // 用户实机截图报的 bug：这张卡把同一件事说了两遍 —— 插件往 `saves_error` 里写的
         // 「…需更新后才能管理存档（装了带存档同步的新版 RPK 再试）」是一句，界面自己的
-        // 「…需更新后才能管理存档（手环侧没有回应 amakano.app.hello）」又是一句，还一红一黄。
+        // 「…需更新后才能管理存档（手环侧没有回应 stella.app.hello）」又是一句，还一红一黄。
         // 现在验收的是**分工**：一句结论（为什么）＋ 一句怎么办（下一步），各自只出现一次。
         let mut snapshot = Snapshot::default();
         snapshot.page = Page::Saves;
         // 插件侧只置状态位（不再写第二句话），这是真机上的真实形态。
         snapshot.saves_unsupported = true;
-        assert!(snapshot.saves_error.is_empty(), "通道被版本卡住时插件不该再写 saves_error");
+        assert!(
+            snapshot.saves_error.is_empty(),
+            "通道被版本卡住时插件不该再写 saves_error"
+        );
 
         let tree = render(&snapshot);
         let texts = tree.texts();
 
-        let conclusions = texts.iter().filter(|text| text.contains("手环端应用版本过旧")).count();
+        let conclusions = texts
+            .iter()
+            .filter(|text| text.contains("手环端应用版本过旧"))
+            .count();
         assert_eq!(conclusions, 1, "结论只许渲染一次：{texts:?}");
-        let actions = texts.iter().filter(|text| text.contains("重新安装带存档功能的新版 RPK")).count();
+        let actions = texts
+            .iter()
+            .filter(|text| text.contains("重新安装带存档功能的新版 RPK"))
+            .count();
         assert_eq!(actions, 1, "「怎么办」只许渲染一次：{texts:?}");
 
         let conclusion = snapshot.saves_blocked_hint();
         let action = snapshot.saves_blocked_action();
         // 结论解释「为什么不可用」（手环没回能力查询），怎么办只说下一步动作，不重复判断。
         assert!(conclusion.contains("没有回应"), "{conclusion}");
-        assert!(!action.contains("版本过旧"), "「怎么办」不许重复结论里的判断：{action}");
+        assert!(
+            !action.contains("版本过旧"),
+            "「怎么办」不许重复结论里的判断：{action}"
+        );
         assert_ne!(conclusion, action);
         // 卡片上就是这两行，不多不少。
         assert!(texts.contains(&conclusion.as_str()) && texts.contains(&action.as_str()));
 
         // 只用一种警示样式：标题那一行是警示色，正文两行都是普通文字色（不再红黄叠着）。
-        let title = tree.find(|node| node.text.as_deref() == Some("存档通道不可用")).first().cloned();
+        let title = tree
+            .find(|node| node.text.as_deref() == Some("存档通道不可用"))
+            .first()
+            .cloned();
         assert_eq!(title.expect("卡片要有标题").get("fg"), Some(BAD));
         for line in [conclusion.as_str(), action.as_str()] {
-            let node = tree.find(|node| node.text.as_deref() == Some(line)).first().cloned();
+            let node = tree
+                .find(|node| node.text.as_deref() == Some(line))
+                .first()
+                .cloned();
             let node = node.unwrap_or_else(|| panic!("{line} 应该是卡片里的一行"));
             assert_ne!(node.get("fg"), Some(WARN), "正文不该再是黄色警示：{line}");
             assert_ne!(node.get("fg"), Some(BAD), "正文不该再是红色警示：{line}");
@@ -554,8 +808,14 @@ mod tests {
 
         // 状态归状态：存档管理那一格只说「列表读没读到」，不再写「等待手环回应」——
         // 结论已经说了手环端应用过旧，再写「等待」等于让人以为再等等会好。
-        assert!(texts.iter().any(|text| text.contains("读不到手环存档")), "{texts:?}");
-        assert!(!texts.iter().any(|text| text.contains("等待手环回应")), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("读不到手环存档")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("等待手环回应")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -565,7 +825,10 @@ mod tests {
         assert!(snapshot.saves_blocked_notice().is_none());
         let tree = render(&snapshot);
         let texts = tree.texts();
-        assert!(!texts.iter().any(|text| text.contains("手环端应用版本过旧")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("手环端应用版本过旧")),
+            "{texts:?}"
+        );
         assert!(!texts.contains(&"存档通道不可用"));
     }
 
@@ -576,11 +839,30 @@ mod tests {
         snapshot.save_protocol = Some(1);
         let tree = render(&snapshot);
         assert_eq!(manual_save_count(&snapshot.saves()), 0);
-        assert!(tree.texts().iter().any(|text| text.contains("还没有自动存档")));
-        assert!(tree.texts().iter().any(|text| text.contains("还没有手动存档")));
+        assert!(
+            tree.texts()
+                .iter()
+                .any(|text| text.contains("还没有自动存档"))
+        );
+        assert!(
+            tree.texts()
+                .iter()
+                .any(|text| text.contains("还没有手动存档"))
+        );
         // 一条存档都没有时不能导出（没什么可导的），但可以导入/刷新。
-        assert!(tree.find(|node| node.get("on.click") == Some("save-export")).is_empty());
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-import")).len(), 1);
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("save-refresh")).len(), 1);
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("save-export"))
+                .is_empty()
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-import"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("save-refresh"))
+                .len(),
+            1
+        );
     }
 }

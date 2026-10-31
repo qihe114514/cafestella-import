@@ -40,8 +40,7 @@ pub fn render(snapshot: &Snapshot) -> Node {
 
 /// 通道不可用 / 读取失败的那张卡：**一句结论 + 一句怎么办**（和存档页同一条规矩）。
 fn notice_card(conclusion: &str, action: &str) -> Node {
-    let mut card = section("阅读统计读不到", None)
-        .child(label(conclusion, SIZE_SMALL, TEXT_SUB));
+    let mut card = section("阅读统计读不到", None).child(label(conclusion, SIZE_SMALL, TEXT_SUB));
     if !action.is_empty() {
         card = card.child(label(action, SIZE_TINY, TEXT_DIM));
     }
@@ -51,11 +50,11 @@ fn notice_card(conclusion: &str, action: &str) -> Node {
 /// 还没读到时的空状态。
 fn waiting_card(snapshot: &Snapshot) -> Node {
     let hint = if snapshot.device.connected && snapshot.device.alive {
-        "点下面的「读取统计」，把《甜蜜女友2》里的阅读时长读过来。"
+        "点下面的「读取统计」，把《星光咖啡馆与死神之蝶》里的阅读时长读过来。"
     } else if snapshot.device.connected {
-        "手环已连接，但《甜蜜女友2》还没在前台运行：在手环上打开它，再点「读取统计」。"
+        "手环已连接，但《星光咖啡馆与死神之蝶》还没在前台运行：在手环上打开它，再点「读取统计」。"
     } else {
-        "先在顶部的任务条点「连接设备」，并在手环上打开《甜蜜女友2》，再回来读取统计。"
+        "先在顶部的任务条点「连接设备」，并在手环上打开《星光咖啡馆与死神之蝶》，再回来读取统计。"
     };
     section("手环上的阅读统计", Some("尚未读取".into()))
         .child(empty(hint))
@@ -77,9 +76,11 @@ fn hero(stats: &ReadingStatsView) -> Node {
 
     // 徽章必须包在 row 里：直接挂在 column 卡片的子节点上会被 cross-axis 拉满整行宽，
     // 一颗胶囊变成一条横杠（窄窗截图里一眼就看出来）。
-    let today = Node::new(Tag::Div)
-        .row()
-        .child(badge(&format!("今日 {}", stats.today_label), TEXT_MAIN, INFO_BG));
+    let today = Node::new(Tag::Div).row().child(badge(
+        &format!("今日 {}", stats.today_label),
+        TEXT_MAIN,
+        INFO_BG,
+    ));
 
     section("总阅读时长", Some(stats.head_line()))
         .child(big)
@@ -104,7 +105,12 @@ fn recent(stats: &ReadingStatsView) -> Node {
     if stats.recent.is_empty() {
         return card.child(empty("手环上还没有按天的阅读记录。"));
     }
-    let mut list = Node::new(Tag::Scroll).full().scroll("y").maxh(LIST_MAX_HEIGHT).column().gap(6);
+    let mut list = Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(LIST_MAX_HEIGHT)
+        .column()
+        .gap(6);
     for day in stats.recent.iter().rev() {
         let is_today = !stats.today.is_empty() && day.date == stats.today;
         let mut row = Node::new(Tag::Div)
@@ -132,10 +138,18 @@ fn recent(stats: &ReadingStatsView) -> Node {
 /// 底部：读取 / 刷新。
 fn footer(snapshot: &Snapshot) -> Node {
     let ready = !snapshot.stats_blocked() && !snapshot.stats_busy;
-    let label_text = if snapshot.stats.is_some() { "刷新统计" } else { "读取统计" };
+    let label_text = if snapshot.stats.is_some() {
+        "刷新统计"
+    } else {
+        "读取统计"
+    };
 
-    let mut card = section("从手环读取", Some(card_hint(snapshot)))
-        .child(primary_button(label_text, actions::STATS_REFRESH, ready, snapshot));
+    let mut card = section("从手环读取", Some(card_hint(snapshot))).child(primary_button(
+        label_text,
+        actions::STATS_REFRESH,
+        ready,
+        snapshot,
+    ));
     if snapshot.stats_busy {
         card = card.child(label("正在读手环上的统计…", SIZE_TINY, TEXT_SUB));
     }
@@ -180,8 +194,16 @@ mod tests {
             today_label: "25 分钟".into(),
             longest_label: "1 小时 40 分（9月1日）".into(),
             recent: vec![
-                RecentDayView { date: "2026-09-11".into(), label: "40 分钟".into(), seconds: 2400 },
-                RecentDayView { date: "2026-09-12".into(), label: "25 分钟".into(), seconds: 1500 },
+                RecentDayView {
+                    date: "2026-09-11".into(),
+                    label: "40 分钟".into(),
+                    seconds: 2400,
+                },
+                RecentDayView {
+                    date: "2026-09-12".into(),
+                    label: "25 分钟".into(),
+                    seconds: 1500,
+                },
             ],
         }
     }
@@ -201,19 +223,41 @@ mod tests {
         let tree = render(&page_with_stats());
         let texts = tree.texts();
         // 需求点名的五个数各自的名目都要在界面上出现
-        for required in ["阅读天数", "总阅读时长", "总阅读天数", "今日阅读时长", "单日阅读最长时长"] {
+        for required in [
+            "阅读天数",
+            "总阅读时长",
+            "总阅读天数",
+            "今日阅读时长",
+            "单日阅读最长时长",
+        ] {
             assert!(texts.contains(&required), "缺「{required}」：{texts:?}");
         }
         // 对应的值也要在（这些字符串全部来自手环侧，插件不许自己重算）
-        for value in ["4 小时 12 分", "15 天", "连续 3 天", "25 分钟", "1 小时 40 分（9月1日）"] {
-            assert!(texts.iter().any(|text| *text == value), "缺值 {value}：{texts:?}");
+        for value in [
+            "4 小时 12 分",
+            "15 天",
+            "连续 3 天",
+            "25 分钟",
+            "1 小时 40 分（9月1日）",
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == value),
+                "缺值 {value}：{texts:?}"
+            );
         }
         // 「总阅读时长」只在主卡出现一次，不在明细里重复同一行
-        assert_eq!(texts.iter().filter(|text| **text == "总阅读时长").count(), 1);
+        assert_eq!(
+            texts.iter().filter(|text| **text == "总阅读时长").count(),
+            1
+        );
         // 最近明细要带上「今天」徽章
         assert!(texts.contains(&"今天"), "{texts:?}");
         // 刷新按钮恰好一个
-        assert_eq!(tree.find(|node| node.get("on.click") == Some("stats-refresh")).len(), 1);
+        assert_eq!(
+            tree.find(|node| node.get("on.click") == Some("stats-refresh"))
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -229,14 +273,23 @@ mod tests {
         let tree = render(&snapshot);
         let texts = tree.texts();
         assert_eq!(
-            texts.iter().filter(|text| text.contains("手环端应用版本过旧")).count(),
+            texts
+                .iter()
+                .filter(|text| text.contains("手环端应用版本过旧"))
+                .count(),
             1,
             "结论只许说一次：{texts:?}"
         );
-        assert!(texts.iter().any(|text| text.contains("0.1.0")), "结论里要有手环版本号");
+        assert!(
+            texts.iter().any(|text| text.contains("0.1.0")),
+            "结论里要有手环版本号"
+        );
         assert!(texts.iter().any(|text| text.contains("重新安装新版 RPK")));
         // 通道不可用时刷新按钮禁用（禁用的按钮不挂事件）
-        assert!(tree.find(|node| node.get("on.click") == Some("stats-refresh")).is_empty());
+        assert!(
+            tree.find(|node| node.get("on.click") == Some("stats-refresh"))
+                .is_empty()
+        );
 
         // 还没问过能力（协议都没协商出来）时**不该**弹这张卡，只是「还没读到」。
         let mut fresh = Snapshot::default();
@@ -245,8 +298,14 @@ mod tests {
         assert!(fresh.stats_notice().is_none());
         let fresh_tree = render(&fresh);
         let fresh_texts = fresh_tree.texts();
-        assert!(!fresh_texts.iter().any(|text| text.contains("版本过旧")), "{fresh_texts:?}");
-        assert!(fresh_texts.iter().any(|text| text.contains("尚未读取")), "{fresh_texts:?}");
+        assert!(
+            !fresh_texts.iter().any(|text| text.contains("版本过旧")),
+            "{fresh_texts:?}"
+        );
+        assert!(
+            fresh_texts.iter().any(|text| text.contains("尚未读取")),
+            "{fresh_texts:?}"
+        );
     }
 
     #[test]
@@ -264,11 +323,27 @@ mod tests {
         });
         let empty_tree = render(&snapshot);
         let empty_texts = empty_tree.texts();
-        assert!(empty_texts.iter().any(|text| text.contains("还没有阅读记录")), "{empty_texts:?}");
+        assert!(
+            empty_texts
+                .iter()
+                .any(|text| text.contains("还没有阅读记录")),
+            "{empty_texts:?}"
+        );
         // 明细也是空的，所以「最近几天」那张卡给出空状态 —— 这是**正常结果**，不是错误。
-        assert!(empty_texts.iter().any(|text| text.contains("还没有按天的阅读记录")), "{empty_texts:?}");
-        assert!(!empty_texts.iter().any(|text| text.contains("读不到")), "{empty_texts:?}");
-        assert!(!empty_texts.iter().any(|text| text.contains("尚未读取")), "{empty_texts:?}");
+        assert!(
+            empty_texts
+                .iter()
+                .any(|text| text.contains("还没有按天的阅读记录")),
+            "{empty_texts:?}"
+        );
+        assert!(
+            !empty_texts.iter().any(|text| text.contains("读不到")),
+            "{empty_texts:?}"
+        );
+        assert!(
+            !empty_texts.iter().any(|text| text.contains("尚未读取")),
+            "{empty_texts:?}"
+        );
 
         // 解析失败则是另一回事：要给一句人话（日志那半由插件侧写）。
         let mut broken = page_with_stats();
@@ -276,8 +351,18 @@ mod tests {
         broken.stats_error = "手环回包缺字段：labels（界面文案由手环侧生成）".into();
         let broken_tree = render(&broken);
         let broken_texts = broken_tree.texts();
-        assert!(broken_texts.iter().any(|text| text.contains("阅读统计读不到")), "{broken_texts:?}");
-        assert!(broken_texts.iter().any(|text| text.contains("缺字段：labels")), "{broken_texts:?}");
+        assert!(
+            broken_texts
+                .iter()
+                .any(|text| text.contains("阅读统计读不到")),
+            "{broken_texts:?}"
+        );
+        assert!(
+            broken_texts
+                .iter()
+                .any(|text| text.contains("缺字段：labels")),
+            "{broken_texts:?}"
+        );
         assert!(
             !broken_texts.iter().any(|text| text.contains("尚未读取")),
             "失败要说失败，不能说「还没读」：{broken_texts:?}"
@@ -293,7 +378,11 @@ mod tests {
 
         let not_object = serde_json::json!([1, 2, 3]);
         let error = ReadingStatsView::from_json(&not_object).unwrap_err();
-        assert!(error.message().contains("不是 JSON 对象"), "{}", error.message());
+        assert!(
+            error.message().contains("不是 JSON 对象"),
+            "{}",
+            error.message()
+        );
 
         // 缺 today 同样要报错（它是「今天」这一行的依据）
         let without_today = serde_json::json!({ "labels": {
@@ -308,7 +397,10 @@ mod tests {
         let tree = render(&page_with_stats());
         let texts = tree.texts();
         // 两天的明细都在，值就是手环侧给的那两个字符串（插件不重算）
-        assert!(texts.contains(&"2026-09-11") && texts.contains(&"2026-09-12"), "{texts:?}");
+        assert!(
+            texts.contains(&"2026-09-11") && texts.contains(&"2026-09-12"),
+            "{texts:?}"
+        );
         assert!(texts.iter().any(|text| *text == "40 分钟"), "{texts:?}");
         assert_eq!(view().recent.len(), 2);
     }

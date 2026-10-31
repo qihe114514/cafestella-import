@@ -5,24 +5,15 @@
 // 会把事件分发器堵死（真机日志只有 `dialog probe started`、没有 finished，
 // 之后连与对话框无关的按钮都点不动）。剪贴板不需要用户交互，所以它是这条路上唯一还能用的落点。
 //
-// 这里的两个函数都**不做任何等待用户的事**：调用方（`lib.rs` 的
-// `start_save_export` / `start_save_import`）仍然把它们丢在 `spawn` 里跑 —— 那是一条硬规矩
-// （`on_event` / `on_ui_event` 必须立刻返回），不是对这些接口的额外怀疑。
-//
-// `astrobox-ng-wit` 0.2.2 的 `astrobox-psys-host.wit`（第 25-28 行）原文：
-//
-// ```wit
-// interface clipboard {
-//     read-text: func() -> future<result<string>>;
-//     write-text: func(text: string) -> future<result>;
-// }
-// ```
+// 这里的两个函数都**不做任何等待用户的事**：v4 的调用方（`lib.rs` 的
+// `start_save_export` / `start_save_import`）本身就是 async，直接在事件链上 await。
+// 剪贴板不弹窗口、不等点击，所以不会重演 Dialog 卡死分发器的问题。
 //
 // 也就是说：读回的是 `result<string>`，写只回一个 `result`（没有内容），两边失败都是 `Err`，
 // 但 WIT 里**没有携带错误细节** —— 所以失败时只能把「宿主返回了错误」这句话交给界面，
 // 真机证据（日志行）才是下一步判断权限的唯一依据。
 
-use astrobox_ng_wit::astrobox::psys_host::clipboard;
+use astrobox_ng_wit::astrobox::psys_host_v4::clipboard;
 
 use crate::saves::SaveError;
 
@@ -34,9 +25,9 @@ use crate::saves::SaveError;
 ///
 /// 返回 `(信封字节数, 是否读回核对通过)`。
 pub async fn write_envelope(text: &str) -> Result<(usize, bool), SaveError> {
-    clipboard::write_text(text)
-        .await
-        .map_err(|()| SaveError::new("写入剪贴板失败（宿主返回了错误，可能是权限或剪贴板不可用）"))?;
+    clipboard::write_text(text.to_string()).await.map_err(|_| {
+        SaveError::new("写入剪贴板失败（宿主返回了错误，可能是权限或剪贴板不可用）")
+    })?;
     let bytes = text.len();
     let verified = match clipboard::read_text().await {
         Ok(back) if back == text => true,
@@ -49,9 +40,12 @@ pub async fn write_envelope(text: &str) -> Result<(usize, bool), SaveError> {
             );
             false
         }
-        Err(()) => {
+        Err(_) => {
             // 读回要单独一次权限/焦点，失败很常见；导出本身已经成功了。
-            tracing::warn!(bytes, "clipboard read-back failed, the write itself succeeded");
+            tracing::warn!(
+                bytes,
+                "clipboard read-back failed, the write itself succeeded"
+            );
             false
         }
     };
@@ -65,5 +59,5 @@ pub async fn write_envelope(text: &str) -> Result<(usize, bool), SaveError> {
 pub async fn read_envelope_text() -> Result<String, SaveError> {
     clipboard::read_text()
         .await
-        .map_err(|()| SaveError::new("读取剪贴板失败（宿主返回了错误，可能是权限或剪贴板不可用）"))
+        .map_err(|_| SaveError::new("读取剪贴板失败（宿主返回了错误，可能是权限或剪贴板不可用）"))
 }

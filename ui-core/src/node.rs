@@ -71,11 +71,21 @@ pub struct Node {
 
 impl Node {
     pub fn new(tag: Tag) -> Self {
-        Self { tag, text: None, props: Vec::new(), children: Vec::new() }
+        Self {
+            tag,
+            text: None,
+            props: Vec::new(),
+            children: Vec::new(),
+        }
     }
 
     pub fn text(tag: Tag, value: impl Into<String>) -> Self {
-        Self { tag, text: Some(value.into()), props: Vec::new(), children: Vec::new() }
+        Self {
+            tag,
+            text: Some(value.into()),
+            props: Vec::new(),
+            children: Vec::new(),
+        }
     }
 
     /// 设置属性；同名属性会被覆盖（保留原有位置，避免顺序漂移）。
@@ -100,7 +110,10 @@ impl Node {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.props.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+        self.props
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
     }
 
     pub fn child(mut self, child: Node) -> Self {
@@ -170,11 +183,13 @@ impl Node {
     }
 
     pub fn pad_x(self, value: u32) -> Self {
-        self.prop("pl", value.to_string()).prop("pr", value.to_string())
+        self.prop("pl", value.to_string())
+            .prop("pr", value.to_string())
     }
 
     pub fn pad_y(self, value: u32) -> Self {
-        self.prop("pt", value.to_string()).prop("pb", value.to_string())
+        self.prop("pt", value.to_string())
+            .prop("pb", value.to_string())
     }
 
     pub fn pad_t(self, value: u32) -> Self {
@@ -403,7 +418,10 @@ impl Node {
 
         let mut object = Map::new();
         object.insert("tag".into(), json!(self.tag.wire()));
-        object.insert("text".into(), self.text.clone().map_or(Value::Null, Value::String));
+        object.insert(
+            "text".into(),
+            self.text.clone().map_or(Value::Null, Value::String),
+        );
         object.insert("props".into(), Value::Object(props));
         object.insert(
             "children".into(),
@@ -440,18 +458,31 @@ impl Node {
 
     /// 所有可见文本，按渲染顺序。
     pub fn texts(&self) -> Vec<&str> {
-        self.find(|node| node.text.is_some()).iter().filter_map(|node| node.text.as_deref()).collect()
+        self.find(|node| node.text.is_some())
+            .iter()
+            .filter_map(|node| node.text.as_deref())
+            .collect()
     }
 }
 
 /// 一行文本。
 pub fn label(value: impl Into<String>, size: u32, color: &str) -> Node {
-    Node::text(Tag::P, value).size(size).fg(color).prop("lh", "1.45")
+    Node::text(Tag::P, value)
+        .size(size)
+        .fg(color)
+        .prop("lh", "1.45")
 }
 
 /// 小号胶囊徽章。`shrink(0)` 是必要的：flex 里徽章被压窄会让文字折行。
 pub fn badge(value: impl Into<String>, fg: &str, bg: &str) -> Node {
-    Node::text(Tag::Badge, value).size(11).fg(fg).bg(bg).pad_x(8).pad_y(3).radius(999).shrink(0.0)
+    Node::text(Tag::Badge, value)
+        .size(11)
+        .fg(fg)
+        .bg(bg)
+        .pad_x(8)
+        .pad_y(3)
+        .radius(999)
+        .shrink(0.0)
 }
 
 /// 分段进度条：把 `percent` 摊到 `segments` 个等宽小块上。
@@ -474,10 +505,10 @@ pub fn segmented_bar_sized(
         let color = if index < filled {
             // 逐段在两色之间插值，让「一条渐变」跨在多个独立元素上。
             let t = index as f32 / (segments.saturating_sub(1)).max(1) as f32;
-            colors
-                .get(0)
-                .zip(colors.get(1))
-                .map_or_else(|| track.to_string(), |(a, b)| crate::theme::lerp_hex(a, b, t))
+            colors.get(0).zip(colors.get(1)).map_or_else(
+                || track.to_string(),
+                |(a, b)| crate::theme::lerp_hex(a, b, t),
+            )
         } else {
             track.to_string()
         };
