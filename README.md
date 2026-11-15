@@ -1,15 +1,15 @@
 # 星光咖啡馆与死神之蝶导入插件
 
-AstroBox 插件 `cafestella-import`，当前版本 **3.2.1**，负责章节图片推送、存档管理、阅读统计和可选云存档同步。插件与主仓分别维护 Git 历史；主仓有意忽略此目录，发布时两边都要提交。
+AstroBox 插件 `cafestella-import`，当前版本 **3.3.5**，负责章节图片推送、存档管理、阅读统计和可选云存档同步。插件与主仓分别维护 Git 历史；主仓有意忽略此目录，发布时两边都要提交。
 
 ## 内置内容
 
-- `packs/p00.pack`…`p20.pack`：21 个资源包，含公共资源、各线路图片、事件 CG、SD 演出与成人向 CG。
+- `packs/adult00.pack`：成人向资源包，包含图片及配套章节文本；当前 ABP 仅内置此包。
 - `packs/index.json`：包清单；界面按本作线路及 CG 分组筛选，不沿用其他作品的章节表。
 - `packs/cloud-config.json`：云服务入口。默认 `server` 为空，云同步显示“尚未配置”，不会把账号或存档发送到其他项目的服务。
-- 剧情正文、流程图和鉴赏目录由手环应用提供，插件只推送图片并管理同步通道。
+- 章节文本随资源包传输；流程图和鉴赏目录由手环应用提供。插件按包内清单传输资源并管理同步通道。
 
-先同步公共资源，再按线路与需要同步其余资源；空间不足时可暂不传成人向 CG。插件删除资源包后可重新推送，存档删除仍需二次确认。
+安装后可按需推送成人向图片及配套章节文本；流程图和鉴赏目录由手环应用提供。插件删除资源包后可重新推送，存档删除仍需二次确认。
 
 ## 传输与界面
 
@@ -50,7 +50,7 @@ RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu cargo build --release --target was
 node tools/run-python.js astrobox-plugin/cafestella-import/scripts/build_dist.py --release --skip-build --package
 ```
 
-本轮验证：宿主逻辑 50 项、UI 107 项通过；1 项手工预览导出未执行。wasm 编译成功，ABP 含新 `cafestella_import.wasm`、API Level 4 / WASI 3 manifest 与全部 23 个附加文件。打包后须核对 wasm 哈希与 manifest，不要误用旧 dist 产物。
+发布时须核对 ABP 中的 WASM 与 release 构建产物哈希一致，且 manifest 声明的附加文件全部存在。
 
 ## 宿主接口与限制
 
