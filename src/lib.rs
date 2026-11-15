@@ -4408,6 +4408,11 @@ mod host {
     }
     async fn handle_action(action: Action) {
         match action {
+            Action::OpenPanel => {
+                // Resolve the device permission prompt before the browser can cover it.
+                let _ = psys_host::device::get_connected_device_list().await;
+                server::reopen().await;
+            }
             Action::Nav(page) => {
                 update(|state| {
                     state.page = page;
