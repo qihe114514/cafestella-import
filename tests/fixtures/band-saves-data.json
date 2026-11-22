@@ -1,0 +1,8 @@
+{
+  "type": "stella.saves.data",
+  "requestId": "saves-cafestella-fixture",
+  "seq": 0,
+  "total": 1,
+  "last": true,
+  "data": "{\"autoSave\":{\"storyId\":\"cafestella\",\"chapter\":0,\"chapterTitle\":\"共通线 · 本章资源\",\"packId\":\"共通线\",\"packScene\":23,\"currentDialogue\":0,\"currentScene\":23,\"savedAt\":1789196000769,\"choice\":[],\"routeState\":{},\"settings\":{\"textSpeed\":25,\"textSize\":22,\"autoPlaySpeed\":\"medium\"}},\"slots\":3,\"saves\":[{\"storyId\":\"cafestella\",\"chapter\":0,\"chapterTitle\":\"共通线 · 本章资源\",\"packId\":\"共通线\",\"packScene\":1,\"currentDialogue\":2,\"currentScene\":1,\"savedAt\":1789195631509,\"choice\":[],\"routeState\":{},\"settings\":{\"textSpeed\":25,\"textSize\":22,\"autoPlaySpeed\":\"medium\"}},{\"storyId\":\"cafestella\",\"chapter\":0,\"chapterTitle\":\"共通线 · 本章资源\",\"packId\":\"共通线\",\"packScene\":4,\"currentDialogue\":0,\"currentScene\":4,\"savedAt\":1789195982418,\"choice\":[],\"routeState\":{},\"settings\":{\"textSpeed\":25,\"textSize\":22,\"autoPlaySpeed\":\"medium\"}},{\"storyId\":\"cafestella\",\"chapter\":0,\"chapterTitle\":\"共通线 · 本章资源\",\"packId\":\"共通线\",\"packScene\":26,\"currentDialogue\":0,\"currentScene\":26,\"savedAt\":1789196006924,\"choice\":[],\"routeState\":{},\"settings\":{\"textSpeed\":25,\"textSize\":22,\"autoPlaySpeed\":\"medium\"}}]}"
+}

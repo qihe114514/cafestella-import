@@ -1,10 +1,63 @@
 //! 星光咖啡馆与死神之蝶导入插件（WASM 组件本体）。
 //! 纯协议、存档合并逻辑可在宿主机测试；宿主调用集中在 wasm32 的 host 模块。
+#![recursion_limit = "256"]
 mod cloud;
+mod panel_auth;
 mod request;
 #[path = "host/saves.rs"]
 mod saves;
 use cafestella_ui::{ModeParams, TransferMode, chunk_label};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PACK_SEND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PACK_SEND_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct PackSendGuard;
+
+impl PackSendGuard {
+    fn try_acquire() -> Option<Self> {
+        PACK_SEND_ACTIVE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PackSendGuard {
+    fn drop(&mut self) {
+        PACK_SEND_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn request_pack_send() -> Option<PackSendGuard> {
+    PACK_SEND_PENDING.store(false, Ordering::Relaxed);
+    match PackSendGuard::try_acquire() {
+        Some(guard) => Some(guard),
+        None => {
+            PACK_SEND_PENDING.store(true, Ordering::Release);
+            None
+        }
+    }
+}
+
+fn take_pending_pack_send() -> bool {
+    PACK_SEND_PENDING.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+mod pack_send_guard_tests {
+    use super::{PackSendGuard, request_pack_send, take_pending_pack_send};
+
+    #[test]
+    fn overlapping_send_requests_are_drained_after_the_active_sender() {
+        let first = PackSendGuard::try_acquire().expect("first sender acquires the guard");
+        assert!(request_pack_send().is_none());
+        assert!(take_pending_pack_send());
+        drop(first);
+        assert!(request_pack_send().is_some());
+    }
+}
+
 const MAX_SAVE_SLOTS: usize = 20;
 const SAVE_PROTOCOL: u32 = 1;
 const INITIAL_WINDOW: usize = TransferMode::Steady.params().initial_window;
@@ -198,7 +251,15 @@ fn transfer_live(
 }
 
 #[cfg(target_arch = "wasm32")]
+extern crate self as astrobox_ng_wit;
+#[cfg(target_arch = "wasm32")]
+pub use host::wit::{astrobox, exports};
+
+#[cfg(target_arch = "wasm32")]
 mod host {
+    pub mod wit {
+        wit_bindgen::generate!({ path: "wit", world: "psys-world-v4-http", generate_all, pub_export_macro: true, default_bindings_module: "crate::host::wit" });
+    }
     use crate::request::{FOLLOWUP_DELAY_MS, PendingRequest, RequestKind, Slot, TimeoutAction};
     use crate::saves;
     use crate::saves::now_ms;
@@ -221,6 +282,7 @@ mod host {
         SaveExportView, SaveImportView, SessionStage, Snapshot, StatusKind, TransferMode,
         TransferView, band_envelope, chunk_label, human_bytes, parse_action, refresh_steps,
     };
+    use futures::future::join_all;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
@@ -233,6 +295,8 @@ mod host {
     mod http;
     mod logger;
     mod render;
+    mod server;
+    mod web;
 
     const PACKAGE_NAME: &str = "cn.cafestella.qihe";
     async fn send_message(addr: &str, payload: &str) -> Result<(), String> {
@@ -355,12 +419,14 @@ mod host {
         number: usize,
         title: String,
         bytes: usize,
+        files: usize,
         minutes: usize,
         scenes: usize,
         dialogues: usize,
     }
     struct State {
         element_id: Option<String>,
+        native_ui: bool,
         version: String,
         device_addr: String,
         device_name: String,
@@ -433,12 +499,19 @@ mod host {
         stats_supported: bool,
         stats_busy: bool,
         cloud_phase: cloud::CloudPhase,
+        account_auth: String,
         cloud_detail: String,
         cloud_account_name: String,
         cloud_bound: bool,
         cloud_qq: String,
         cloud_code: String,
         cloud_expires_at: String,
+        cloud_authorization: Option<cloud::DeviceAuthorization>,
+        cloud_redeemed: Option<cloud::RedeemedCredential>,
+        cloud_device_rotation: Option<(String, String)>,
+        cloud_redeem_gate: crate::cloud::RedeemGate,
+        cloud_deferred_sync: Option<crate::cloud::DeferredSync>,
+        cloud_deferred_ticket: u64,
         cloud_reread: Option<cloud::CloudRun>,
         cloud_generation: u64,
         cloud_running: bool,
@@ -451,12 +524,14 @@ mod host {
         band_queue: std::collections::VecDeque<cloud::BandOperation>,
         save_list_session: Option<u64>,
         save_put_session: Option<u64>,
+        cloud_put_run: Option<cloud::CloudRun>,
     }
     fn state() -> &'static Mutex<State> {
         static STATE: OnceLock<Mutex<State>> = OnceLock::new();
         STATE.get_or_init(|| {
             Mutex::new(State {
                 element_id: None,
+                native_ui: false,
                 version: String::new(),
                 device_addr: String::new(),
                 device_name: String::new(),
@@ -478,7 +553,7 @@ mod host {
                 sync_queue: Vec::new(),
                 pending_checked: false,
                 pending_answered: false,
-                status: "先点「连接设备」，再在章节列表里点「同步」".into(),
+                status: "先点「连接设备」，再同步补全资源包".into(),
                 status_kind: StatusKind::Info,
                 transfer: None,
                 installed: Vec::new(),
@@ -530,12 +605,19 @@ mod host {
                 stats_busy: false,
                 cloud_server: String::new(),
                 cloud_phase: cloud::CloudPhase::Loading,
+                account_auth: "idle".into(),
                 cloud_detail: String::new(),
                 cloud_account_name: String::new(),
                 cloud_bound: false,
                 cloud_qq: String::new(),
                 cloud_code: String::new(),
                 cloud_expires_at: String::new(),
+                cloud_authorization: None,
+                cloud_redeemed: None,
+                cloud_device_rotation: None,
+                cloud_redeem_gate: crate::cloud::RedeemGate::default(),
+                cloud_deferred_sync: None,
+                cloud_deferred_ticket: 0,
                 cloud_reread: None,
                 cloud_generation: 0,
                 cloud_running: false,
@@ -547,11 +629,19 @@ mod host {
                 band_queue: std::collections::VecDeque::new(),
                 save_list_session: None,
                 save_put_session: None,
+                cloud_put_run: None,
             })
         })
     }
     fn update<T>(action: impl FnOnce(&mut State) -> T) -> T {
-        action(&mut state().lock().unwrap_or_else(|error| error.into_inner()))
+        let (result, wake) = {
+            let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
+            let running = state.cloud_running;
+            let result = action(&mut state);
+            (result, running && !state.cloud_running && state.cloud_deferred_sync.is_some())
+        };
+        if wake { schedule_deferred_cloud_sync(); }
+        result
     }
     fn set_stage(stage: SessionStage) {
         update(|state| {
@@ -588,12 +678,53 @@ mod host {
         credential: String,
         #[serde(default)]
         local: crate::cloud::LocalState,
+        #[serde(default, rename = "deviceRotationAccount", skip_serializing_if = "Option::is_none")]
+        device_rotation_account: Option<String>,
+        #[serde(default, rename = "accountMigrationPending")]
+        account_migration_pending: bool,
     }
     #[derive(Clone)]
     struct CloudBandPut {
+        owner: cloud::CloudRun,
         band: crate::cloud::BandSnapshot,
         local: crate::cloud::LocalState,
         merged: crate::cloud::Merged,
+    }
+
+    fn discard_cloud_write(state: &mut State) {
+        let cancel_write = state.save_put_session.is_some() || state.cloud_put_run.is_some();
+        let cancel_request = state.request.get().is_some_and(|request| {
+            cancel_write && request.kind == RequestKind::SavePut
+        });
+        if cancel_request {
+            state.request = Slot::idle();
+        }
+        if cancel_write {
+            state.saves_busy = false;
+        }
+        state.band_queue.retain(|operation| !matches!(operation, cloud::BandOperation::Put { .. }));
+        state.cloud_pending = None;
+        state.save_put_session = None;
+        state.cloud_put_run = None;
+    }
+
+    fn invalidate_cloud_work(state: &mut State) {
+        let cancel_read = state.request.get().is_some_and(|request| {
+            request.kind == RequestKind::SaveList
+                && (state.cloud_reread.is_some()
+                    || state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.accepts(&request.id)))
+        });
+        if cancel_read {
+            state.request = Slot::idle();
+            state.saves_busy = false;
+        }
+        state.cloud_deferred_sync = None;
+        state.cloud_reread = None;
+        state.cloud_synced_session = None;
+        state.cloud_conflict_retries = 0;
+        state.band_queue.clear();
+        state.save_list_session = None;
+        discard_cloud_write(state);
     }
     fn random_cloud_id() -> Result<String, http::ApiFailure> {
         http::random_id().map_err(http::ApiFailure::transport)
@@ -605,9 +736,52 @@ mod host {
             .map_err(|error| error.to_string())
     }
     fn save_cloud_state() -> Result<(), String> {
-        let data = update(|state| state.cloud_persisted.clone());
-        let text = serde_json::to_string(&data).map_err(|error| error.to_string())?;
-        replace_cloud_state(&text)
+        crate::cloud::write_locked(state(), |state| {
+            let text = serde_json::to_string(&state.cloud_persisted).map_err(|error| error.to_string())?;
+            replace_cloud_state(&text)
+        })
+    }
+    fn confirm_cloud_migration() -> Result<bool, String> {
+        let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
+        if !state.cloud_persisted.account_migration_pending {
+            return Ok(false);
+        }
+        if state.cloud_running {
+            return Err("账号操作仍在进行，请稍后确认迁移".into());
+        }
+        if state.account_auth != "authorized" || !state.cloud_bound || state.cloud_persisted.credential.is_empty() {
+            return Err("请先完成 AstroBox 授权与 QQ 绑定".into());
+        }
+        let mut persisted = state.cloud_persisted.clone();
+        persisted.account_migration_pending = false;
+        let text = serde_json::to_string(&persisted).map_err(|error| error.to_string())?;
+        replace_cloud_state(&text)?;
+        state.cloud_persisted = persisted;
+        Ok(true)
+    }
+    fn assign_ids_and_save_cloud_state(
+        session: u64,
+        band: &crate::cloud::BandSnapshot,
+    ) -> Result<(), String> {
+        let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
+        if state.session != session {
+            return Err("连接已变化，忽略旧存档回包".into());
+        }
+        let candidate = crate::cloud::assign_ids_transactionally(
+            &state.cloud_persisted.local,
+            band,
+            now_ms(),
+            &mut crate::cloud::RandomIds,
+            |local| {
+                let mut persisted = state.cloud_persisted.clone();
+                persisted.local = local.clone();
+                let text =
+                    serde_json::to_string(&persisted).map_err(|error| error.to_string())?;
+                replace_cloud_state(&text)
+            },
+        )?;
+        state.cloud_persisted.local = candidate;
+        Ok(())
     }
     /// 只有基线/观察快照真正落盘，才允许对外宣称云同步完成。
     fn persist_cloud_success(
@@ -674,16 +848,33 @@ mod host {
                 .is_some_and(|transfer| transfer.started)
             && !state.saves_busy
     }
+    fn schedule_deferred_cloud_sync() {
+        arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string());
+    }
+    fn deferred_read_failed(session: u64, account: &str, id: Option<&str>) {
+        let retry = update(|state| {
+            let Some(pending) = state.cloud_deferred_sync.as_mut() else { return false; };
+            if pending.session != session || pending.account != account || !pending.fail(id) { return false; }
+            state.cloud_detail = if pending.exhausted() {
+                "自动同步读取失败，请点同步重试".into()
+            } else {
+                "自动同步读取失败，将重试；也可点同步手动重试".into()
+            };
+            !pending.exhausted()
+        });
+        if retry { schedule_deferred_cloud_sync(); }
+        render();
+    }
     async fn request_band_operation(operation: cloud::BandOperation) {
         let session = match operation {
-            cloud::BandOperation::List { session } | cloud::BandOperation::Put { session, .. } => {
-                session
-            }
+            cloud::BandOperation::List { session } | cloud::BandOperation::DeferredList { session, .. } => session,
+            cloud::BandOperation::Put { ref run, .. } => run.session,
         };
         update(|state| {
             if state.session == session
-                && !state.band_queue.iter().any(|queued| {
-                    std::mem::discriminant(queued) == std::mem::discriminant(&operation)
+                && !state.band_queue.iter().any(|queued| match (queued, &operation) {
+                    (cloud::BandOperation::DeferredList { session: a, account: b, ticket: c }, cloud::BandOperation::DeferredList { session: x, account: y, ticket: z }) => a == x && b == y && c == z,
+                    _ => std::mem::discriminant(queued) == std::mem::discriminant(&operation),
                 })
             {
                 state.band_queue.push_back(operation);
@@ -697,7 +888,17 @@ mod host {
             if !band_is_free(state, session) {
                 return None;
             }
-            state.band_queue.pop_front()
+            let account = state.cloud_persisted.account_id.clone();
+            let pending = state.cloud_deferred_sync.clone();
+            crate::cloud::pop_valid_operation(&mut state.band_queue, |operation| match operation {
+                cloud::BandOperation::DeferredList { session: owner, account: owner_account, ticket } => {
+                    *owner == session && *owner_account == account && pending.as_ref().is_some_and(|p| p.queued_for(*owner, owner_account, *ticket))
+                        && state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                        && state.cloud_persisted.device_rotation_account.is_none()
+                        && state.cloud_redeemed.is_none()
+                }
+                _ => true,
+            })
         });
         let Some(operation) = next else { return };
         match operation {
@@ -705,9 +906,28 @@ mod host {
                 update(|state| state.save_list_session = Some(session));
                 request_save_list().await;
             }
-            cloud::BandOperation::Put { session, band } => {
-                update(|state| state.save_put_session = Some(session));
-                request_save_put("replace", band.slots, band.auto_save).await;
+            cloud::BandOperation::DeferredList { session, account, ticket } => {
+                let valid = update(|state| state.session == session && state.cloud_persisted.account_id == account
+                    && state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                    && state.cloud_persisted.device_rotation_account.is_none() && state.cloud_redeemed.is_none()
+                    && state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.queued_for(session, &account, ticket)));
+                if valid {
+                    update(|state| state.save_list_session = Some(session));
+                    request_deferred_save_list(session, account, ticket).await;
+                } else {
+                    arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "band-pump", "session": session }).to_string());
+                }
+            }
+            cloud::BandOperation::Put { run, band } => {
+                if cloud::verify_band_write(&run).await.is_err() { return; }
+                let run_copy = run.clone();
+                let accepted = update(|state| {
+                    if !cloud::band_write_live(state, &run) { return false; }
+                    state.save_put_session = Some(run.session);
+                    state.cloud_put_run = Some(run);
+                    true
+                });
+                if accepted { request_cloud_save_put(run_copy, band.slots, band.auto_save).await; }
             }
         }
     }
@@ -832,7 +1052,7 @@ mod host {
                 continue;
             };
             if !root.join(file).exists() {
-                return Err(format!("章节包文件缺失：{file}"));
+                return Err(format!("资源包文件缺失：{file}"));
             }
             packs.push(LibraryPack {
                 file: file.into(),
@@ -844,28 +1064,25 @@ mod host {
                     .unwrap_or(id)
                     .into(),
                 bytes: entry.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize,
+                files: entry.get("files").and_then(Value::as_u64).unwrap_or(0) as usize,
                 minutes: entry.get("minutes").and_then(Value::as_u64).unwrap_or(0) as usize,
                 scenes: entry.get("scenes").and_then(Value::as_u64).unwrap_or(0) as usize,
                 dialogues: entry.get("dialogues").and_then(Value::as_u64).unwrap_or(0) as usize,
             });
         }
         if packs.is_empty() {
-            return Err("插件内没有章节包".into());
+            return Err("插件内没有补全资源包".into());
         }
         packs.sort_by_key(|pack| pack.number);
         Ok(packs)
     }
     fn library_summary(packs: &[LibraryPack]) -> String {
         let bytes: usize = packs.iter().map(|pack| pack.bytes).sum();
-        let minutes: usize = packs.iter().map(|pack| pack.minutes).sum();
-        let scenes: usize = packs.iter().map(|pack| pack.scenes).sum();
-        let dialogues: usize = packs.iter().map(|pack| pack.dialogues).sum();
+        let files: usize = packs.iter().map(|pack| pack.files).sum();
         format!(
-            "内置 {} 章 · {scenes} 场景 · {dialogues} 句对白 · {} · 阅读时长约 {} 小时 {} 分钟",
+            "{} 个补全资源包 · {files} 个文件 · {}",
             packs.len(),
-            human_bytes(bytes),
-            minutes / 60,
-            minutes % 60
+            human_bytes(bytes)
         )
     }
     fn find_library_pack(number: usize) -> Option<LibraryPack> {
@@ -886,7 +1103,7 @@ mod host {
         let Some(pack) = find_library_pack(number) else {
             set_status(
                 StatusKind::Bad,
-                format!("找不到第 {number} 章，请检查插件内的章节清单"),
+                format!("找不到编号为 {number} 的资源包，请检查资源包清单"),
             );
             render();
             return;
@@ -902,7 +1119,7 @@ mod host {
         let data = match fs::read(&path) {
             Ok(data) => data,
             Err(error) => {
-                set_status(StatusKind::Bad, format!("读取章节包失败：{error}"));
+                set_status(StatusKind::Bad, format!("读取补全资源包失败：{error}"));
                 render();
                 return;
             }
@@ -1020,7 +1237,7 @@ mod host {
             None => {
                 set_status(
                     StatusKind::Warn,
-                    "手环上没有可继续的断点，请在推送页选择章节同步",
+                    "手环上没有可继续的断点，请在推送页重新同步补全资源包",
                 );
                 render();
             }
@@ -1040,7 +1257,7 @@ mod host {
         match first {
             Some(number) => start_embedded_transfer(number).await,
             None => {
-                set_status(StatusKind::Info, "没有需要同步的章节");
+                set_status(StatusKind::Info, "没有需要同步的资源包");
                 render();
             }
         }
@@ -1062,7 +1279,7 @@ mod host {
     }
     fn parse_pack(data: &[u8]) -> Result<(PackMeta, Vec<PackFile>), String> {
         let mut archive =
-            ZipArchive::new(Cursor::new(data)).map_err(|_| "章节包无法读取".to_string())?;
+            ZipArchive::new(Cursor::new(data)).map_err(|_| "资源包无法读取".to_string())?;
         let mut meta = PackMeta {
             name: String::new(),
             pack_id: String::new(),
@@ -1076,22 +1293,22 @@ mod host {
         for index in 0..archive.len() {
             let mut entry = archive
                 .by_index(index)
-                .map_err(|_| "章节包条目错误".to_string())?;
+                .map_err(|_| "资源包条目错误".to_string())?;
             if entry.is_dir() {
                 continue;
             }
             let path = entry.name().replace('\\', "/");
             if path.starts_with('/') || path.split('/').any(|part| part == ".." || part.is_empty())
             {
-                return Err("章节包路径无效".into());
+                return Err("资源包路径无效".into());
             }
             let mut bytes = Vec::new();
             entry
                 .read_to_end(&mut bytes)
-                .map_err(|_| "章节包读取失败".to_string())?;
+                .map_err(|_| "资源包读取失败".to_string())?;
             if path == "pack.txt" {
                 let manifest: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| "章节包清单无效".to_string())?;
+                    serde_json::from_slice(&bytes).map_err(|_| "资源包清单无效".to_string())?;
                 meta.pack_id = manifest
                     .get("packId")
                     .and_then(Value::as_str)
@@ -1118,7 +1335,7 @@ mod host {
             &meta.chapter_name,
             files.len(),
         ) {
-            return Err("章节包元数据无效".into());
+            return Err("资源包元数据无效".into());
         }
         Ok((meta, files))
     }
@@ -1139,6 +1356,7 @@ mod host {
                 title: pack.title.clone(),
                 minutes: pack.minutes,
                 bytes: pack.bytes,
+                files: pack.files,
                 scenes: pack.scenes,
                 dialogues: pack.dialogues,
                 installed: current.installed.iter().any(|record| record.id == pack.id),
@@ -1226,6 +1444,7 @@ mod host {
         };
         let (log_warns, log_errors) = logger::counts();
         Snapshot {
+            native_ui: current.native_ui,
             page: current.page,
             version: current.version.clone(),
             stage: current.stage,
@@ -1293,6 +1512,10 @@ mod host {
                 ),
             cloud_phase: current.cloud_phase.wire().into(),
             cloud_detail: current.cloud_detail.clone(),
+            cloud_migration_pending: current.cloud_persisted.account_migration_pending,
+            cloud_migration_ready: current.account_auth == "authorized"
+                && current.cloud_bound
+                && !current.cloud_persisted.credential.is_empty(),
             cloud_account_name: current.cloud_account_name.clone(),
             cloud_qq: current.cloud_qq.clone(),
             cloud_code: current.cloud_code.clone(),
@@ -1492,6 +1715,17 @@ mod host {
         }
     }
     async fn dispatch_request(kind: RequestKind, payload: String, id: String, probe: bool) {
+        dispatch_request_owned(kind, payload, id, probe, None).await;
+    }
+    async fn dispatch_request_owned(kind: RequestKind, payload: String, id: String, probe: bool, deferred: Option<(u64, String, u64)>) {
+        if kind == RequestKind::SavePut {
+            let cloud_write = update(|state| state.save_put_session.is_some());
+            let run = update(|state| state.cloud_put_run.clone());
+            if cloud_write {
+                let Some(run) = run else { return; };
+                if cloud::verify_band_write(&run).await.is_err() { return; }
+            }
+        }
         let (addr, session, busy) = {
             let current = state().lock().unwrap_or_else(|error| error.into_inner());
             (
@@ -1507,22 +1741,27 @@ mod host {
                 }
                 match kind {
                     RequestKind::SaveList if state.save_list_session == Some(session) => {
-                        let operation = cloud::BandOperation::List { session };
+                        let operation = match &deferred {
+                            Some((session, account, ticket)) => cloud::BandOperation::DeferredList { session: *session, account: account.clone(), ticket: *ticket },
+                            None => cloud::BandOperation::List { session },
+                        };
                         if !state
                             .band_queue
                             .iter()
-                            .any(|queued| matches!(queued, cloud::BandOperation::List { .. }))
+                            .any(|queued| match (queued, &operation) {
+                                (cloud::BandOperation::DeferredList { session: a, account: b, ticket: c }, cloud::BandOperation::DeferredList { session: x, account: y, ticket: z }) => a == x && b == y && c == z,
+                                _ => std::mem::discriminant(queued) == std::mem::discriminant(&operation),
+                            })
                         {
                             state.band_queue.push_back(operation);
                         }
                     }
                     RequestKind::SavePut if state.save_put_session == Some(session) => {
-                        if let Some(band) = state
-                            .cloud_pending
-                            .as_ref()
-                            .map(|pending| pending.band.clone())
+                        if let Some((band, run)) = state.cloud_pending.as_ref()
+                            .zip(state.cloud_put_run.as_ref())
+                            .map(|(pending, run)| (pending.band.clone(), run.clone()))
                         {
-                            let operation = cloud::BandOperation::Put { session, band };
+                            let operation = cloud::BandOperation::Put { run, band };
                             if !state
                                 .band_queue
                                 .iter()
@@ -1543,6 +1782,10 @@ mod host {
             return;
         }
         if addr.is_empty() {
+            if let Some((owner_session, account, ticket)) = &deferred {
+                let matches = update(|state| state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == *owner_session && pending.account == *account && pending.ticket() == *ticket));
+                if matches { deferred_read_failed(*owner_session, account, None); }
+            }
             update(|state| {
                 if state.verify_request.as_deref() == Some(id.as_str()) {
                     state.verify_request = None;
@@ -1556,6 +1799,13 @@ mod host {
             render();
             return;
         }
+        if let Some((owner_session, account, ticket)) = &deferred {
+            let accepted = update(|state| {
+                if state.session != *owner_session || state.cloud_persisted.account_id != *account { return false; }
+                state.cloud_deferred_sync.as_mut().is_some_and(|pending| pending.sent_for(Some((*owner_session, account, *ticket)), &id))
+            });
+            if !accepted { return; }
+        }
         update(|state| {
             state.request.arm(PendingRequest {
                 kind,
@@ -1567,8 +1817,22 @@ mod host {
                 probe,
             });
         });
+        let account = update(|state| state.cloud_persisted.account_id.clone());
+        let send_guard_id = id.clone();
+        let mut send_guard = Some(crate::cloud::RedeemGuard::new(move || {
+            if kind == RequestKind::SaveList {
+                update(|state| {
+                    if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == account && pending.accepts(&send_guard_id)) {
+                        state.request.clear_if_matches(&send_guard_id);
+                        state.saves_busy = false;
+                    }
+                });
+                deferred_read_failed(session, &account, Some(&send_guard_id));
+            }
+        }));
         if send_message(&addr, &payload).await.is_err() {
             clear_request(&id);
+            drop(send_guard.take());
             let failures = update(|state| {
                 state.send_failures += 1;
                 if state.send_failures >= 3 && state.connected {
@@ -1600,7 +1864,7 @@ mod host {
             } else if drop_verify {
                 set_status(
                     StatusKind::Bad,
-                    "核对安装状态失败：请刷新章节列表确认这一章是否已装上",
+                    "核对安装状态失败：请刷新已安装资源包列表确认资源是否已装上",
                 );
             }
             set_status(
@@ -1613,12 +1877,17 @@ mod host {
             render();
             return;
         }
+        if let Some(mut guard) = send_guard { guard.disarm(); }
         arm_timer(
             kind.timeout_ms(),
             json!({ "type": "stella.timer", "kind": "request", "requestId": id }).to_string(),
         );
     }
     fn fail_request(kind: RequestKind, request_id: &str) {
+        if kind == RequestKind::SaveList {
+            let (session, account) = update(|state| (state.session, state.cloud_persisted.account_id.clone()));
+            deferred_read_failed(session, &account, Some(request_id));
+        }
         let failure = update(|state| {
             let session = state.session;
             let mut failure = None;
@@ -1628,7 +1897,7 @@ mod host {
             if state.save_list_session.take() == Some(session) && kind == RequestKind::SaveList {
                 if state.cloud_pending.is_some() {
                     failure = Some("无法核对手环写回结果");
-                } else {
+                } else if state.cloud_deferred_sync.is_none() && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
                     state.cloud_phase = cloud::CloudPhase::Failed;
                     state.cloud_detail = "读取手环存档超时，请重试".into();
                     state.cloud_running = false;
@@ -1650,8 +1919,8 @@ mod host {
             RequestKind::Pending => {
                 "手环没有响应（未完成传输状态未知），请确认游戏已打开后重新连接"
             }
-            RequestKind::PackList => "手环没有响应（章节列表读取失败），请确认游戏已打开后重新连接",
-            RequestKind::Delete => "手环没有响应，章节包未删除，请稍后重试",
+            RequestKind::PackList => "手环没有响应（已安装资源包列表读取失败），请确认游戏已打开后重新连接",
+            RequestKind::Delete => "手环没有响应，资源包未删除，请稍后重试",
             RequestKind::ClearCache => "手环没有响应，未完成缓存未清理，请稍后重试",
             RequestKind::Ping => "手环没有响应（心跳超时）",
             RequestKind::Hello
@@ -1709,7 +1978,7 @@ mod host {
                 });
                 set_status(
                     StatusKind::Bad,
-                    "核对安装状态失败：请刷新章节列表确认这一章是否已装上",
+                    "核对安装状态失败：请刷新已安装资源包列表确认资源是否已装上",
                 );
                 render();
                 return;
@@ -1754,12 +2023,19 @@ mod host {
                 current
                     .request
                     .get()
-                    .map(|request| (request.kind, request.payload.clone(), request.addr.clone()))
+                    .map(|request| (request.kind, request.payload.clone(), request.addr.clone(), current.cloud_put_run.clone(), current.save_put_session.is_some()))
             }
         };
-        let Some((kind, payload, addr)) = retry else {
+        let Some((kind, payload, addr, cloud_run, cloud_write)) = retry else {
             return;
         };
+        if kind == RequestKind::SavePut && cloud_write {
+            let Some(run) = cloud_run else { clear_request(request_id); return; };
+            if cloud::verify_band_write(&run).await.is_err() {
+                clear_request(request_id);
+                return;
+            }
+        }
         let _ = send_message(&addr, &payload).await;
         set_status(
             StatusKind::Warn,
@@ -1781,18 +2057,47 @@ mod host {
         }
     }
     async fn send_next_packet() {
-        for (addr, payload, index) in next_packets() {
-            let alive = update(|state| {
-                state.transfer.as_ref().is_some_and(|transfer| {
-                    transfer.started && transfer.request_id == payload_request_id(&payload)
-                })
-            });
-            if !alive {
-                break;
+        loop {
+            let Some(_send_guard) = crate::request_pack_send() else {
+                return;
+            };
+            loop {
+                let packets = next_packets();
+                if let Some((addr, payload, index)) = packets.first().cloned() {
+                    let request_id = payload_request_id(&payload);
+                    let alive = update(|state| {
+                        state.transfer.as_ref().is_some_and(|transfer| {
+                            transfer.started && transfer.request_id == request_id
+                        })
+                    });
+                    if alive {
+                        send_packet(addr, payload, index, false).await;
+                        for group in packets[1..].chunks(2) {
+                            let alive = update(|state| {
+                                state.transfer.as_ref().is_some_and(|transfer| {
+                                    transfer.started && transfer.request_id == request_id
+                                })
+                            });
+                            if !alive {
+                                break;
+                            }
+                            let sends = group.iter().cloned().map(|(addr, payload, index)| async move {
+                                send_packet(addr, payload, index, false).await;
+                            });
+                            join_all(sends).await;
+                        }
+                    }
+                }
+                arm_transfer_tick();
+                if !crate::take_pending_pack_send() {
+                    break;
+                }
             }
-            send_packet(addr, payload, index, false).await;
+            drop(_send_guard);
+            if !crate::take_pending_pack_send() {
+                return;
+            }
         }
-        arm_transfer_tick();
     }
     fn payload_request_id(payload: &str) -> String {
         serde_json::from_str::<Value>(payload)
@@ -2162,6 +2467,41 @@ mod host {
                 })
                 .await
             }
+            Some("cloud-deferred") => {
+                let session = update(|state| {
+                    let pending = state.cloud_deferred_sync.as_ref()?;
+                    if pending.session != state.session || pending.account != state.cloud_persisted.account_id {
+                        state.cloud_deferred_sync = None;
+                        return None;
+                    }
+                    if !pending.ready(state.session, &state.cloud_persisted.account_id, state.connected,
+                        state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                            && state.cloud_persisted.device_rotation_account.is_none()
+                            && state.cloud_redeemed.is_none(),
+                        state.save_revision_supported, state.cloud_redeem_gate.busy()) || state.cloud_running {
+                        return None;
+                    }
+                    let session = pending.session;
+                    let account = pending.account.clone();
+                    state.cloud_deferred_ticket = state.cloud_deferred_ticket.wrapping_add(1);
+                    let ticket = state.cloud_deferred_ticket;
+                    if !state.cloud_deferred_sync.as_mut().unwrap().queue_with_ticket(ticket) { return None; }
+                    Some((session, account, ticket))
+                });
+                if let Some((session, account, ticket)) = session {
+                    let guard_account = account.clone();
+                    let mut guard = crate::cloud::RedeemGuard::new(move || {
+                        update(|state| {
+                            state.band_queue.retain(|operation| !matches!(operation, cloud::BandOperation::DeferredList { session: s, account: a, ticket: t } if *s == session && *a == guard_account && *t == ticket));
+                        });
+                        let matches = update(|state| state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == guard_account && pending.ticket() == ticket));
+                        if matches { deferred_read_failed(session, &guard_account, None); }
+                        arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "band-pump", "session": session }).to_string());
+                    });
+                    request_band_operation(cloud::BandOperation::DeferredList { session, account, ticket }).await;
+                    guard.disarm();
+                }
+            }
             Some("band-pump") => {
                 let timer_session = value.get("session").and_then(Value::as_u64);
                 if timer_session.is_none_or(|session| update(|state| state.session) == session) {
@@ -2182,13 +2522,13 @@ mod host {
                 .map(|item| item.name)
                 .collect();
             let detail = if known.is_empty() {
-                "（AstroBox 里也没有设备记录）".to_string()
+                "（设备接口没有返回记录；若 AstroBox 显示已连接，请检查本插件的“设备”权限）".to_string()
             } else {
                 format!("（记录里有 {}，但当前都不在线）", known.join("、"))
             };
             set_status(
                 StatusKind::Bad,
-                format!("未找到在线的手环{detail}，请先在 AstroBox 里连接设备"),
+                format!("未找到在线的手环{detail}，请在 AstroBox 连接设备后重试"),
             );
             update(|state| state.connected = false);
             render();
@@ -2207,10 +2547,13 @@ mod host {
             state.band_queue.clear();
             state.save_list_session = None;
             state.save_put_session = None;
+            state.cloud_put_run = None;
             state.cloud_pending = None;
-            state.cloud_generation = state.cloud_generation.wrapping_add(1);
+            if crate::cloud::connection_invalidates_cloud(&state.cloud_redeem_gate) {
+                state.cloud_generation = state.cloud_generation.wrapping_add(1);
+                state.cloud_running = false;
+            }
             state.cloud_reread = None;
-            state.cloud_running = false;
             if matches!(
                 state.cloud_phase,
                 cloud::CloudPhase::Syncing | cloud::CloudPhase::Applying
@@ -2406,6 +2749,13 @@ mod host {
         )
         .await;
     }
+    async fn request_deferred_save_list(session: u64, account: String, ticket: u64) {
+        with_shards(&SAVE_SHARDS, SaveShardSlot::reset);
+        let id = format!("saves-{}-deferred-{ticket}", now_ms());
+        dispatch_request_owned(RequestKind::SaveList,
+            json!({ "type": "stella.saves.list", "requestId": id }).to_string(),
+            id, false, Some((session, account, ticket))).await;
+    }
     async fn request_stats() {
         with_shards(&STATS_SHARDS, SaveShardSlot::reset);
         let id = format!("stats-{}", now_ms());
@@ -2416,6 +2766,10 @@ mod host {
             false,
         )
         .await;
+    }
+    async fn request_cloud_save_put(run: cloud::CloudRun, saves: Vec<Value>, auto_save: Option<Value>) {
+        if cloud::verify_band_write(&run).await.is_err() { return; }
+        request_save_put("replace", saves, auto_save).await;
     }
     async fn request_save_put(action: &str, saves: Vec<Value>, auto_save: Option<Value>) {
         let id = format!("savput-{}", now_ms());
@@ -2888,7 +3242,7 @@ mod host {
                 if live {
                     state.status = "同步已开始，请等待完成或失败".into();
                 } else if state.pack_meta.is_none() {
-                    state.status = "请先在章节列表里点某一章的「同步」".into();
+                    state.status = "请先在推送页同步补全资源包".into();
                 } else {
                     state.status = "请先点「连接设备」".into();
                 }
@@ -3035,7 +3389,7 @@ mod host {
                             chapter_name: value
                                 .get("chapterName")
                                 .and_then(Value::as_str)
-                                .unwrap_or("未命名章节包")
+                                .unwrap_or("未命名资源包")
                                 .to_string(),
                             bytes: value.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize,
                             chunks: value.get("chunks").and_then(Value::as_u64).unwrap_or(0)
@@ -3178,9 +3532,16 @@ mod host {
                     current.cache_bytes = cache_bytes;
                     current.cache_files = cache_files;
                     if current.resume.is_none() && cache_bytes == 0 {
+                        let installed_count = current
+                            .library
+                            .iter()
+                            .filter(|pack| {
+                                current.installed.iter().any(|record| record.id == pack.id)
+                            })
+                            .count();
                         current.status = format!(
-                            "已连接《星光咖啡馆与死神之蝶》，手环已安装 {} 个章节包",
-                            current.installed.len()
+                            "已连接《星光咖啡馆与死神之蝶》，手环已安装 {} 个资源包",
+                            installed_count
                         );
                         current.status_kind = StatusKind::Good;
                     }
@@ -3453,9 +3814,20 @@ mod host {
                     })
                 });
                 let Some(session) = session else { return false };
+                let account = update(|state| state.cloud_persisted.account_id.clone());
+                let guard_id = request_id.clone();
+                let mut reply_guard = crate::cloud::RedeemGuard::new(move || {
+                    update(|state| {
+                        if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == account && pending.accepts(&guard_id)) {
+                            state.request.clear_if_matches(&guard_id);
+                            state.saves_busy = false;
+                        }
+                    });
+                    deferred_read_failed(session, &account, Some(&guard_id));
+                });
                 let shards = match push_save_shard(&message) {
                     Ok(Some(shards)) => shards,
-                    Ok(None) => return false,
+                    Ok(None) => { reply_guard.disarm(); return false; },
                     Err(reason) => {
                         tracing::warn!(request_id = %request_id, reason = %reason, "band save reply rejected");
                         let hint = format!("读取手环存档失败：{reason}");
@@ -3497,28 +3869,41 @@ mod host {
                     auto_save: auto_save.clone(),
                     slots: slots.clone(),
                 };
-                let assignment = update(|state| {
-                    if state.session != session {
-                        return Err("连接已变化，忽略旧存档回包".into());
-                    }
-                    crate::cloud::assign_ids(
-                        &mut state.cloud_persisted.local,
-                        &band,
-                        now_ms(),
-                        &mut crate::cloud::RandomIds,
-                    )
-                });
-                if let Err(error) = assignment {
+                if let Err(error) = assign_ids_and_save_cloud_state(session, &band) {
+                    tracing::warn!(%error, "stable cloud save IDs could not be persisted");
+                    let hint = format!("本地云存档身份保存失败：{error}");
                     update(|state| {
-                        state.saves_error = error;
-                        state.saves_busy = false;
+                        if state.session == session {
+                            state.saves_error = hint.clone();
+                            state.saves_busy = false;
+                            state.status = hint.clone();
+                            state.status_kind = StatusKind::Bad;
+                            state.cloud_running = false;
+                            state.cloud_synced_session = None;
+                            state.cloud_phase = cloud::CloudPhase::Failed;
+                            state.cloud_detail = "稳定 ID 保存失败，本次云同步已取消；请重试".into();
+                        }
                     });
                     render();
                     return false;
                 }
-                save_cloud_state();
                 let cloud_decision = update(|state| -> (Option<cloud::CloudRun>, bool, bool) {
+                    if !crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
+                        if state.cloud_deferred_sync.as_ref().is_none_or(|pending| pending.session != session || pending.account != state.cloud_persisted.account_id) {
+                            state.cloud_deferred_sync = Some(crate::cloud::DeferredSync::new(session, state.cloud_persisted.account_id.clone()));
+                        }
+                        if let Some(pending) = state.cloud_deferred_sync.as_mut() { pending.defer_reply(&request_id); }
+                        state.cloud_detail = "存档同步等待授权完成；若未自动继续，请点检查绑定或同步".into();
+                        return (None, false, false);
+                    }
+                    let completed_deferred = state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == state.cloud_persisted.account_id && pending.accepts(&request_id));
+                    if completed_deferred && (state.cloud_running || !state.cloud_bound || state.cloud_persisted.credential.is_empty() || state.cloud_persisted.device_rotation_account.is_some() || state.cloud_redeemed.is_some() || !state.connected) {
+                        state.cloud_deferred_sync.as_mut().unwrap().defer_reply(&request_id);
+                        return (None, false, false);
+                    }
+                    if completed_deferred { state.cloud_synced_session = None; }
                     if std::mem::take(&mut state.cloud_persist_failure) {
+                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
                         let run = state.cloud_reread.clone().unwrap_or(cloud::CloudRun {
                             generation: state.cloud_generation,
                             session,
@@ -3539,6 +3924,7 @@ mod host {
                     };
                     let eligible = state.session == session
                         && state.cloud_bound
+                        && !state.cloud_persisted.account_migration_pending
                         && state.save_revision_supported
                         && state.cloud_synced_session != Some(session)
                         && !state
@@ -3546,15 +3932,18 @@ mod host {
                             .as_ref()
                             .is_some_and(|transfer| transfer.started);
                     if state.cloud_pending.is_some() && state.cloud_reread.is_some() {
+                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
                         (state.cloud_reread.take(), false, false)
                     } else if let Some(run) = state
                         .cloud_reread
                         .clone()
                         .filter(|run| run.session == session)
                     {
+                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
                         state.cloud_reread = None;
                         (Some(run), false, false)
                     } else if eligible {
+                        if completed_deferred { state.cloud_deferred_sync = None; }
                         state.cloud_synced_session = Some(session);
                         state.cloud_generation = state.cloud_generation.wrapping_add(1);
                         state.cloud_conflict_retries = 0;
@@ -3569,15 +3958,26 @@ mod host {
                             false,
                             false,
                         )
+                    } else if completed_deferred {
+                        state.cloud_deferred_sync.as_mut().unwrap().defer_reply(&request_id);
+                        state.cloud_detail = "自动同步等待手环空闲；如未继续，请点同步".into();
+                        (None, false, false)
                     } else if state.cloud_pending.is_some()
                         && state.cloud_persisted.local.observed == band
                     {
-                        state.cloud_pending = None;
-                        (None, true, false)
+                        let owner = state.cloud_pending.as_ref().unwrap().owner.clone();
+                        state.cloud_reread = Some(owner.clone());
+                        (Some(owner), false, false)
                     } else {
                         (None, false, state.cloud_pending.take().is_some())
                     }
                 });
+                update(|state| {
+                    if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.exhausted()) {
+                        state.cloud_detail = "自动同步等待重读次数已用完，请点同步重试".into();
+                    }
+                });
+                reply_guard.disarm();
                 let installed = state()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -3602,9 +4002,12 @@ mod host {
                 settle_refresh_step();
                 if let Some(run) = cloud_decision.0 {
                     cloud::band_ready(run, band).await;
+                    if update(|state| state.cloud_deferred_sync.is_some() && !state.cloud_running) {
+                        schedule_deferred_cloud_sync();
+                    }
                 }
                 if cloud_decision.1 {
-                    cloud::applied(session);
+                    cloud::applied(session).await;
                 }
                 if cloud_decision.2 {
                     cloud::apply_failed(
@@ -3673,7 +4076,13 @@ mod host {
                 });
                 let Some(session) = session else { return false };
                 clear_request(&request_id);
-                let cloud_put = update(|state| state.save_put_session.take() == Some(session));
+                let cloud_put = update(|state| {
+                    let cloud = state.save_put_session == Some(session)
+                        && state.cloud_put_run.as_ref().is_some_and(|run| cloud::band_write_live(state, run));
+                    if cloud { state.save_put_session = None; }
+                    if cloud { state.cloud_put_run = None; }
+                    cloud
+                });
                 if cloud_put {
                     update(|state| state.saves_busy = false);
                     request_band_operation(cloud::BandOperation::List { session }).await;
@@ -3769,6 +4178,47 @@ mod host {
                     })
                 });
                 let Some(session) = session else { return false };
+                let error = message
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                clear_request(&request_id);
+                if error == "revision-mismatch" {
+                    match cloud::band_revision_mismatch(session) {
+                        cloud::BandRevisionConflict::Retry(run) => {
+                            update(|state| {
+                                if state.session == session {
+                                    state.saves_busy = false;
+                                    state.saves_error.clear();
+                                    state.status = "正在读取最新存档并重新合并…".into();
+                                    state.status_kind = StatusKind::Info;
+                                }
+                            });
+                            request_band_operation(cloud::BandOperation::List {
+                                session: run.session,
+                            })
+                            .await;
+                            render();
+                            return false;
+                        }
+                        cloud::BandRevisionConflict::Exhausted => {
+                            update(|state| {
+                                if state.session == session {
+                                    state.saves_busy = false;
+                                    state.saves_error = "手环存档持续变化；云端数据已保留，请手动同步重试".into();
+                                    state.status = state.saves_error.clone();
+                                    state.status_kind = StatusKind::Warn;
+                                }
+                            });
+                            render();
+                            return false;
+                        }
+                        cloud::BandRevisionConflict::NotCloudWrite => {}
+                    }
+                }
+                let account = update(|state| state.cloud_persisted.account_id.clone());
+                deferred_read_failed(session, &account, Some(&request_id));
                 clear_request(&request_id);
                 if update(|state| state.save_put_session.take() == Some(session)) {
                     update(|state| state.saves_busy = false);
@@ -3782,20 +4232,17 @@ mod host {
                     if state.cloud_pending.is_some() {
                         true
                     } else {
-                        state.cloud_phase = cloud::CloudPhase::Failed;
-                        state.cloud_detail = "无法重新读取手环存档，请重试".into();
-                        state.cloud_running = false;
+                        if state.cloud_deferred_sync.is_none() && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
+                            state.cloud_phase = cloud::CloudPhase::Failed;
+                            state.cloud_detail = "无法重新读取手环存档，请重试".into();
+                            state.cloud_running = false;
+                        }
                         false
                     }
                 });
                 if read_failed {
                     cloud::apply_failed(session, "写回后无法重新读取手环存档");
                 }
-                let error = message
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
                 let hint = match error.as_str() {
                     "slot-missing" => "手环上这个槽位已经不存在了，点「刷新」看看现在的列表",
                     "empty" => "没有可写入的存档",
@@ -4351,7 +4798,7 @@ mod host {
             }
             return;
         }
-        if matches!(&action, Action::Nav(_)) {
+        if matches!(&action, Action::Nav(_) | Action::UseNative | Action::BackToLanding) {
             if pointer {
                 clear_pressed();
                 handle_action(action).await;
@@ -4406,12 +4853,32 @@ mod host {
         update(|state| state.refresh_queue = steps);
         run_refresh_step(first).await;
     }
+    async fn wake_deferred_manually() {
+        update(|state| {
+            let Some(pending) = state.cloud_deferred_sync.as_mut() else { return; };
+            if pending.session != state.session || pending.account != state.cloud_persisted.account_id { return; }
+            let old = pending.retry_manually();
+            if let Some(id) = old {
+                if state.request.clear_if_matches(&id) {
+                    state.save_list_session = None;
+                    state.saves_busy = false;
+                }
+            }
+        });
+        handle_timer(&json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string()).await;
+    }
     async fn handle_action(action: Action) {
         match action {
             Action::OpenPanel => {
                 // Resolve the device permission prompt before the browser can cover it.
                 let _ = psys_host::device::get_connected_device_list().await;
                 server::reopen().await;
+            }
+            Action::UseNative | Action::BackToLanding => {
+                update(|state| {
+                    state.native_ui = matches!(action, Action::UseNative);
+                    state.hover = None;
+                });
             }
             Action::Nav(page) => {
                 update(|state| {
@@ -4530,8 +4997,40 @@ mod host {
                 set_status(StatusKind::Info, "已取消删除");
             }
             Action::CloudBindingCode => cloud::binding_code().await,
-            Action::CloudSession => cloud::session().await,
+            Action::CloudSession => {
+                cloud::session().await;
+                wake_deferred_manually().await;
+            },
+            Action::CloudMigrate => match confirm_cloud_migration() {
+                Ok(true) => {
+                    let session = update(|state| {
+                        state.cloud_synced_session = None;
+                        state.cloud_detail = "已确认将当前手环存档迁入新账号，正在同步…".into();
+                        (state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                            && state.connected && state.save_revision_supported)
+                            .then_some(state.session)
+                    });
+                    if let Some(session) = session {
+                        request_band_operation(cloud::BandOperation::List { session }).await;
+                    } else {
+                        set_status(StatusKind::Info, "已确认迁移；连接手环并完成 QQ 绑定后将同步");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => set_status(StatusKind::Bad, format!("迁移确认未能保存：{error}")),
+            },
             Action::CloudSync => {
+                if update(|state| state.cloud_persisted.account_migration_pending) {
+                    update(|state| {
+                        state.cloud_detail = "账号已切换；请先确认是否将当前手环存档迁入新账号".into();
+                    });
+                    render();
+                    return;
+                }
+                if update(|state| state.cloud_deferred_sync.is_some()) {
+                    wake_deferred_manually().await;
+                    return;
+                }
                 let request = update(|state| {
                     if state.cloud_running || !state.cloud_bound {
                         return None;
@@ -4762,16 +5261,16 @@ mod host {
             tracing::info!("Cafestella pack importer loaded");
             load_persisted();
             load_cloud();
-            cloud::load_account().await;
+            cloud::restore_if_authorized().await;
             let version = plugin_version();
             update(|state| state.version = version.clone());
             match load_library() {
                 Ok(packs) => {
-                    tracing::info!(count = packs.len(), summary = %library_summary(&packs), %version, "chapter packs available");
+                    tracing::info!(count = packs.len(), summary = %library_summary(&packs), %version, "supplementary resource packs available");
                     update(|state| {
                         state.library = packs;
                         state.library_error.clear();
-                        state.status = "点「连接设备」开始：插件已内置全部章节包".into();
+                        state.status = "点「连接设备」开始：插件已内置补全资源包".into();
                     });
                 }
                 Err(message) => {
@@ -4779,14 +5278,20 @@ mod host {
                     set_error(ErrorCode::BadPack, &message);
                     update(|state| {
                         state.library_error = message;
-                        state.status = "插件内的章节包不可用".into();
+                        state.status = "插件内的补全资源包不可用".into();
                         state.status_kind = StatusKind::Bad;
                     });
                 }
             }
+            server::start().await;
         }
     }
-    astrobox_ng_wit::export!(ImportPlugin with_types_in astrobox_ng_wit);
+    impl wit::exports::astrobox::psys_plugin_v4::http::Guest for ImportPlugin {
+        async fn handle(server_id: u32, request: psys_host::http_server::Request) -> psys_host::http_server::Response {
+            server::handle(server_id, request).await
+        }
+    }
+    wit::export!(ImportPlugin with_types_in crate::host::wit);
 
     #[cfg(test)]
     mod persistence_tests {

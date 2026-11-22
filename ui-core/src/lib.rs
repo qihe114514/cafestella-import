@@ -33,7 +33,7 @@ pub use snapshot::{
     TransferView, auto_save_row, chunk_label, manual_save_count, missing_save_count,
 };
 pub use theme::PRESS_TIMEOUT_MS;
-pub use theme::{civil_from_days, format_time_ms};
+pub use theme::{civil_from_days, format_time_ms, chapter_line};
 
 use serde_json::{Value, json};
 
@@ -128,13 +128,13 @@ pub const LEGACY_SAVES_VIEW_NAME: &str = "存档（游戏旧版）";
 
 // ------------------------------------------------------------------ 预览样本
 
-/// 章节表在仓库里的位置（测试与预览的当前目录是 ui-core/）。
+/// 资源包表在仓库里的位置（测试与预览的当前目录是 ui-core/）。
 #[cfg(not(target_arch = "wasm32"))]
 const INDEX_PATH: &str = "../packs/index.json";
 
 /// 预览/测试用的样本快照。
 ///
-/// 章节表**直接读真实生成的 `packs/index.json`**，所以截图看到的列表、
+/// 资源包表**直接读真实生成的 `packs/index.json`**，所以截图看到的列表、
 /// 时长、体积与插件里发出去的一模一样 —— 不会出现「预览很美、真机数据不同」这种事。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn demo() -> Snapshot {
@@ -146,25 +146,22 @@ pub fn demo() -> Snapshot {
     let total: usize = library.iter().map(|pack| pack.bytes).sum();
     let received = total / 3;
     // 先把借用出来的值变成自有数据，再把 library 移进快照里。
-    let active = library.iter().find(|pack| pack.number == 5).map_or_else(
-        || "共通线 第五章·结缘".to_string(),
-        |pack| pack.title.clone(),
-    );
-    let resume = library
-        .iter()
-        .find(|pack| pack.number == 4)
-        .map(|pack| ResumeView {
-            pack_id: pack.id.clone(),
-            chapter: pack.title.clone(),
-            percent: 62,
-            received: pack.bytes * 62 / 100,
-            total: pack.bytes,
-            files_done: 17,
-            resume_from: 28,
-        });
+    let active = library
+        .first()
+        .map_or_else(|| "补全资源包".to_string(), |pack| pack.title.clone());
+    let resume = library.first().map(|pack| ResumeView {
+        pack_id: pack.id.clone(),
+        chapter: pack.title.clone(),
+        percent: 62,
+        received: pack.bytes * 62 / 100,
+        total: pack.bytes,
+        files_done: 17,
+        resume_from: 28,
+    });
 
     Snapshot {
-        // 预览夹具：展示「已连上、章节列表也拿到了」这一档（分段条 6/7），
+        native_ui: true,
+        // 预览夹具：展示「已连上、资源包清单也拿到了」这一档（分段条 6/7），
         // 这样界面树导出后能直接看到进度条的点亮效果。
         stage: SessionStage::CatalogReady,
         error: None,
@@ -205,8 +202,8 @@ pub fn demo() -> Snapshot {
         chunk_bytes: 16384,
         transfer_mode: TransferMode::Steady,
         turbo_blocked: String::new(),
-        queue: vec![6, 7, 8, 9],
-        status: "已连接《星光咖啡馆与死神之蝶》，章节列表已同步".into(),
+        queue: Vec::new(),
+        status: "已连接《星光咖啡馆与死神之蝶》，资源包清单已读取".into(),
         status_kind: StatusKind::Good,
         auto_launch: true,
         hover: None,
@@ -233,6 +230,8 @@ pub fn demo() -> Snapshot {
         save_import: None,
         cloud_phase: "synced".into(),
         cloud_detail: "云端与手环已同步（预览样本）".into(),
+        cloud_migration_pending: false,
+        cloud_migration_ready: false,
         cloud_account_name: "预览玩家".into(),
         cloud_qq: "12***89".into(),
         cloud_code: String::new(),
@@ -369,7 +368,7 @@ fn demo_version() -> String {
         .unwrap_or_else(|| "未知".into())
 }
 
-/// 读真实的章节表；读不到就退回到一份 3 章的小样本，保证预览器仍可跑。
+/// 读真实的资源包表；读不到就退回到补全资源包样本，保证预览器仍可跑。
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_library() -> Vec<PackView> {
     std::fs::read_to_string(INDEX_PATH)
@@ -388,11 +387,12 @@ fn demo_library() -> Vec<PackView> {
                         title: entry["title"].as_str().unwrap_or_default().to_string(),
                         minutes: entry["minutes"].as_u64().unwrap_or_default() as usize,
                         bytes: entry["bytes"].as_u64().unwrap_or_default() as usize,
+                        files: entry["files"].as_u64().unwrap_or_default() as usize,
                         scenes: entry["scenes"].as_u64().unwrap_or_default() as usize,
                         dialogues: entry["dialogues"].as_u64().unwrap_or_default() as usize,
-                        installed: number <= 4,
-                        queued: number == 6,
-                        active: number == 5,
+                        installed: true,
+                        queued: false,
+                        active: false,
                     }
                 })
                 .collect()
@@ -404,33 +404,22 @@ fn demo_library() -> Vec<PackView> {
 fn demo_library_fallback() -> Vec<PackView> {
     vec![
         PackView {
-            number: 1,
-            id: "共通线 · 本章资源".into(),
-            title: "共通线 · 本章资源".into(),
-            minutes: 54,
-            bytes: 735_837,
-            scenes: 41,
-            dialogues: 1066,
-            installed: false,
-            queued: false,
-            active: false,
-        },
-        PackView {
-            number: 2,
-            id: "共通线2·转校生".into(),
-            title: "共通线 第二章·转校生".into(),
-            minutes: 57,
-            bytes: 933_961,
-            scenes: 56,
-            dialogues: 1136,
-            installed: false,
+            number: 0,
+            id: "成人资源1".into(),
+            title: "补全资源包".into(),
+            minutes: 0,
+            bytes: 17_009_182,
+            files: 1054,
+            scenes: 0,
+            dialogues: 0,
+            installed: true,
             queued: false,
             active: false,
         },
     ]
 }
 
-/// 手环已安装的记录：编号 1~4 视为已装，外加一条真实的旧版本残留 `common-01`，
+/// 手环已安装的记录：补全包已安装，外加一条旧版本残留，
 /// 好让设备页的「旧版本残留」提醒在预览里也能看到。
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
@@ -441,7 +430,7 @@ fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
             id: pack.id.clone(),
             name: pack.title.clone(),
             bytes: pack.bytes,
-            files: 20 + pack.number,
+            files: pack.files,
             stale: false,
         })
         .collect();
@@ -486,7 +475,7 @@ fn demo_logs() -> Vec<LogLine> {
         (LogLevel::Info, "INFO Cafestella pack importer loaded"),
         (
             LogLevel::Info,
-            "INFO chapter packs available count=15 version=\"0.2.1\"",
+            "INFO supplementary resource packs available count=1 version=\"3.3.7\"",
         ),
         (
             LogLevel::Info,
@@ -497,10 +486,10 @@ fn demo_logs() -> Vec<LogLine> {
             "INFO launched watch app package=\"cn.cafestella.qihe\"",
         ),
         (LogLevel::Warn, "WARN probe timeout, retrying attempt=1"),
-        (LogLevel::Info, "INFO handshake ok, installed packs=5"),
+        (LogLevel::Info, "INFO handshake ok, installed packs=2"),
         (
             LogLevel::Info,
-            "INFO begin pack=\"共通线 第五章·结缘\" files=25 bytes=890362",
+            "INFO begin pack=\"补全资源包\" files=1054 bytes=17009182",
         ),
         (LogLevel::Info, "INFO chunk acked index=41 rtt=42ms"),
         (
@@ -591,42 +580,43 @@ mod tests {
         }
     }
 
-    /// 样本必须真的来自生成的章节表，而且每一章的标题都要能被线路识别 ——
-    /// 标题一改名，线路筛选就会静默失效，这条测试专门盯它。
+    /// 样本必须读取生成的唯一补全资源包条目，避免预览继续展示旧章节清单。
     #[test]
-    fn demo_matches_generated_pack_index_and_routes() {
+    fn demo_matches_the_generated_supplementary_pack_index() {
         let snapshot = demo();
-        assert!(
-            snapshot.library.len() >= 3,
-            "样本章节太少，章节表大概没读到"
-        );
+        assert_eq!(snapshot.library.len(), 1, "预览应读取唯一补全资源包");
+        let pack = &snapshot.library[0];
+        assert_eq!(pack.number, 0);
+        assert_eq!(pack.id, "成人资源1");
+        assert_eq!(pack.title, "补全资源包");
+        assert_eq!(pack.files, 1054);
+        assert!(pack.bytes > 0);
         for pack in &snapshot.library {
             assert!(!pack.id.is_empty(), "第 {} 章缺少 id", pack.number);
             assert!(!pack.title.is_empty(), "第 {} 章缺少标题", pack.number);
             assert!(pack.bytes > 0, "{} 的体积不合理", pack.title);
-            assert_ne!(
-                crate::theme::chapter_line(&pack.title).0,
-                "未知",
-                "标题「{}」没被任何线路识别，筛选会漏掉它",
-                pack.title
-            );
         }
         let total: usize = snapshot.library.iter().map(|pack| pack.bytes).sum();
         assert_eq!(total, snapshot.library_bytes());
-        assert_eq!(snapshot.installed_count(), snapshot.installed.len());
+        assert_eq!(
+            snapshot.installed_count(),
+            snapshot.library.iter().filter(|pack| pack.installed).count()
+        );
     }
 
     #[test]
     fn demo_marks_pending_and_installed_consistently() {
-        let snapshot = demo();
+        let mut snapshot = demo();
+        let current_pack_id = snapshot.library[0].id.clone();
+        snapshot.library[0].installed = false;
+        snapshot
+            .installed
+            .retain(|record| record.id != current_pack_id);
         let stale = snapshot.stale_installed().len();
-        assert!(
-            snapshot.installed_count() > 0 && snapshot.pending_count() > 0,
-            "样本要同时体现「已装」和「未装」"
-        );
-        // 旧版本残留不算内置章节，所以要减掉它才是「已装的内置章节」。
+        assert_eq!(snapshot.pending_count(), 1, "补全资源包应展示待推送状态");
+        // 旧版本残留不算当前资源包安装数。
         assert_eq!(
-            snapshot.installed_count() - stale + snapshot.pending_count(),
+            snapshot.installed_count() + snapshot.pending_count(),
             snapshot.library.len()
         );
         assert_eq!(stale, 1, "样本里要有一条旧版本残留");
@@ -670,7 +660,14 @@ mod tests {
     /// 预览走的是插件解包回包的**同一个函数**。
     #[test]
     fn demo_saves_come_from_the_real_capture() {
-        let snapshot = demo();
+        let mut snapshot = demo();
+        snapshot.installed.push(InstalledView {
+            id: "共通线".into(),
+            name: "存档样本资源".into(),
+            bytes: 735_837,
+            files: 21,
+            stale: false,
+        });
         let rows = snapshot.saves();
         assert_eq!(
             rows.iter().filter(|save| save.is_auto()).count(),
@@ -739,8 +736,10 @@ mod tests {
     /// 禁用的「读档」是用户实机报过的问题，必须继续守着。
     #[test]
     fn saves_page_renders_the_missing_badge() {
-        let mut snapshot = demo();
+        let mut snapshot = Snapshot::default();
+        snapshot.native_ui = true;
         snapshot.page = Page::Saves;
+        snapshot.save_protocol = Some(1);
         let orphan = json!({
             "storyId": "visual-novel-template",
             "chapter": 11,
@@ -829,12 +828,16 @@ mod tests {
     #[test]
     fn installed_count_and_save_badges_read_the_same_installed_list() {
         let mut snapshot = demo();
+        snapshot.library[0].id = "共通线".into();
+        snapshot.installed.retain(|record| !record.stale);
+        snapshot.installed[0].id = "共通线".into();
+        snapshot.installed[0].name = "补全资源包".into();
         let pack_id = "共通线"; // 夹具中四条存档都属于本线路资源包
         assert!(
             snapshot.installed.iter().any(|record| record.id == pack_id),
             "样本里第 1 章是装了的"
         );
-        assert_eq!(snapshot.installed_count(), snapshot.installed.len());
+        assert_eq!(snapshot.installed_count(), 1);
         assert!(
             snapshot.head_line().starts_with("已连接 · "),
             "顶栏要有已安装计数：{}",
@@ -850,7 +853,7 @@ mod tests {
         assert_eq!(
             snapshot.head_line(),
             format!(
-                "已连接 · {}/{} 章已安装",
+                "已连接 · 已装 {}/{} 个资源包",
                 before_count - 1,
                 snapshot.library.len()
             ),

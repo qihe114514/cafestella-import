@@ -295,16 +295,16 @@ fn about(snapshot: &Snapshot) -> Node {
     let grid = kv_grid(
         &[
             ("插件版本", version),
-            ("内置章节", format!("{} 章", snapshot.library.len())),
-            ("已装到手环", format!("{} 章", snapshot.installed_count())),
-            ("章节库容量", human_bytes(snapshot.library_bytes())),
+            ("内置资源包", format!("{} 个", snapshot.library.len())),
+            ("已装到手环", format!("{} 个", snapshot.installed_count())),
+            ("资源包容量", human_bytes(snapshot.library_bytes())),
         ],
         2,
     );
 
     section("关于", None)
         .child(grid)
-        .child(note("章节包已经随插件装好，不需要本机里的游戏文件。"))
+        .child(note("补全资源包已经随插件装好，不需要本机里的游戏文件。"))
 }
 
 #[cfg(test)]

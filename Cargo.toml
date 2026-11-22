@@ -1,6 +1,6 @@
 [package]
 name = "cafestella-import"
-version = "3.2.1"
+version = "3.3.6"
 edition = "2024"
 
 [lib]
@@ -8,7 +8,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cafestella-ui = { path = "ui-core" }
-astrobox-ng-wit = "0.4.0"
+wit-bindgen = { version = "0.57.1", features = ["async-spawn"] }
 base64 = "0.22"
 getrandom = "0.3.4"
 # 存档信封（`src/saves.rs`）要 derive Serialize/Deserialize：字段名必须逐字固定，
@@ -25,6 +25,8 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tracing-subscriber = "0.3"
 wstd = "0.6.8"
+wasip3 = "=0.9.0"
+futures = "0.3"
 
 # ui-core 是不含宿主的纯界面树，单独成成员后可以在宿主机上跑 `cargo test -p cafestella-ui`
 # （插件本体是 wasm 组件，宿主机上编不过）。

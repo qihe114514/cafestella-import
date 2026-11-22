@@ -7,6 +7,9 @@
 use super::snapshot::{LogFilter, NAV_PREFIX, Page, TransferMode};
 use super::theme::LINES;
 
+pub const OPEN_PANEL: &str = "open-panel";
+pub const USE_NATIVE: &str = "use-native";
+pub const BACK_TO_LANDING: &str = "back-to-landing";
 pub const CONNECT: &str = "connect";
 pub const LAUNCH: &str = "launch";
 pub const SYNC_ALL: &str = "sync-all";
@@ -29,6 +32,7 @@ pub const SAVES_CANCEL_DELETE: &str = "save-cancel";
 pub const CLOUD_BINDING_CODE: &str = "cloud-binding-code";
 pub const CLOUD_SESSION: &str = "cloud-session";
 pub const CLOUD_SYNC: &str = "cloud-sync";
+pub const CLOUD_MIGRATE: &str = "cloud-migrate";
 /// 阅读统计：从手环重新读一次（页面上叫「读取统计 / 刷新统计」）。
 pub const STATS_REFRESH: &str = "stats-refresh";
 /// 自动存档的槽位键（手动存档用槽号字符串）。
@@ -123,6 +127,9 @@ pub fn press_id(action: &str) -> String {
 /// 解析后的动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    OpenPanel,
+    UseNative,
+    BackToLanding,
     /// 切换页面。
     Nav(Page),
     Connect,
@@ -155,6 +162,7 @@ pub enum Action {
     CloudBindingCode,
     CloudSession,
     CloudSync,
+    CloudMigrate,
     // ---- 阅读统计 ----
     /// 从手环读一次阅读统计。
     StatsRefresh,
@@ -302,6 +310,9 @@ pub fn parse(id: &str) -> Option<Action> {
             .then(|| Action::Line(Some(rest.to_string())));
     }
     match id {
+        OPEN_PANEL => Some(Action::OpenPanel),
+        USE_NATIVE => Some(Action::UseNative),
+        BACK_TO_LANDING => Some(Action::BackToLanding),
         CONNECT => Some(Action::Connect),
         LAUNCH => Some(Action::Launch),
         SYNC_ALL => Some(Action::SyncAll),
@@ -318,6 +329,7 @@ pub fn parse(id: &str) -> Option<Action> {
         CLOUD_BINDING_CODE => Some(Action::CloudBindingCode),
         CLOUD_SESSION => Some(Action::CloudSession),
         CLOUD_SYNC => Some(Action::CloudSync),
+        CLOUD_MIGRATE => Some(Action::CloudMigrate),
         STATS_REFRESH => Some(Action::StatsRefresh),
         _ => None,
     }
@@ -386,6 +398,7 @@ mod tests {
         assert_eq!(parse(CLOUD_BINDING_CODE), Some(Action::CloudBindingCode));
         assert_eq!(parse(CLOUD_SESSION), Some(Action::CloudSession));
         assert_eq!(parse(CLOUD_SYNC), Some(Action::CloudSync));
+        assert_eq!(parse(CLOUD_MIGRATE), Some(Action::CloudMigrate));
         assert_eq!(parse(STATS_REFRESH), Some(Action::StatsRefresh));
     }
 

@@ -1,4 +1,4 @@
-//! 推送页：连接进度、章节库、手环已安装章节 —— 合并了旧的「概览 / 章节 / 设备」三页。
+//! 推送页：连接进度、资源库、手环已安装资源 —— 合并了旧的「概览 / 章节 / 设备」三页。
 //!
 //! 三块内容原本摊在三页里各画一遍同一个事实（连接走到哪、要同步哪几章、手环上有哪些章）。
 //! 现在按用户任务收成一页：**要往手环里推章节，就都在这一页**。
@@ -8,7 +8,7 @@
 use super::super::actions;
 use super::super::glass::{
     accent_chip, alpha, empty, error_card, meta, panel, primary_button, quiet_button,
-    scrollable_segmented, section, section_with_action, state_badge,
+    section, section_with_action, state_badge,
 };
 use super::super::human_bytes;
 use super::super::node::{Node, Tag, badge, label};
@@ -30,18 +30,17 @@ pub fn render(snapshot: &Snapshot) -> Node {
     // 用户得先知道「为什么按钮都点不动」。
     page.child(legacy_notice(snapshot))
         .child(summary(snapshot))
-        .child(filters(snapshot))
         .child(chapter_list(snapshot))
         .child(broken_notice(snapshot))
         .child(installed_section(snapshot))
 }
 
-/// 章节库汇总 + 「接下来」那一件事 + 批量同步。
+/// 资源库汇总 + 「接下来」那一件事 + 批量同步。
 fn summary(snapshot: &Snapshot) -> Node {
     let mut card = panel(CARD_RADIUS)
         .pad(CARD_PAD)
         .gap(GAP_SM)
-        .child(label("章节库", SIZE_TITLE, TEXT_MAIN).weight(650));
+        .child(label("资源库", SIZE_TITLE, TEXT_MAIN).weight(650));
 
     if snapshot.library.is_empty() {
         // 读不出来时要看得见原因，不能只显示一个零。
@@ -49,76 +48,53 @@ fn summary(snapshot: &Snapshot) -> Node {
     }
 
     let pending = snapshot.pending_count();
-    card = card.child(meta(format!(
-        "共 {} 章 · 阅读时长约 {} 小时 · {} · 已装 {}/{}",
+    let mut summary = format!(
+        "共 {} 个资源包 · {} · 已装 {}/{}",
         snapshot.library.len(),
-        snapshot.total_hours(),
         human_bytes(snapshot.library_bytes()),
         snapshot.installed_count(),
         snapshot.library.len()
-    )));
+    );
+    if snapshot.total_minutes() > 0 {
+        summary.push_str(&format!(" · 阅读时长约 {} 小时", snapshot.total_hours()));
+    }
+    card = card.child(meta(summary));
 
     // 「接下来」只在最要紧的一件事上说一句 —— 上一版这里是一张列了 3~5 条的清单。
     let (kind, text) = snapshot.next_step();
     card = card.child(label(text, SIZE_SMALL, kind.color()));
 
     card.child(primary_button(
-        &format!("同步剩余 {pending} 章"),
+        &format!("同步剩余 {pending} 个资源包"),
         actions::SYNC_ALL,
         pending > 0
             && !snapshot.is_transferring()
             && snapshot.device.connected
             && snapshot.device.alive
-            // 1.x 旧代游戏读不了 2.0 的章节包：同步入口（含下面每章的「同步」）整体禁用，
+            // 1.x 旧代游戏读不了 2.0 的资源包：同步入口整体禁用，
             // 原因由最上面的 legacy_notice 卡说，按钮只负责不可点。
             && !snapshot.band_game_legacy,
         snapshot,
     ))
 }
 
-/// 线路筛选：外层 `Tag::Scroll` + `scroll("x")`，里面每一项 `shrink(0)` ，
-/// 任何 ≤400px 宽度下都只会滚动、不会把「番外」裁掉半个。
-fn filters(snapshot: &Snapshot) -> Node {
-    let mut items = vec![(
-        "全部".to_string(),
-        actions::line_id(None),
-        snapshot.line_filter.is_none(),
-    )];
-    for line in LINES {
-        items.push((
-            line.to_string(),
-            actions::line_id(Some(line)),
-            snapshot.line_filter.as_deref() == Some(line),
-        ));
-    }
-    panel(CARD_RADIUS)
-        .pad(CARD_PAD)
-        .gap(GAP_SM)
-        .child(label("按路线", SIZE_SMALL, TEXT_DIM))
-        .child(scrollable_segmented(&items, true, snapshot))
-}
-
-/// 章节列表。
+/// 资源包列表。
 fn chapter_list(snapshot: &Snapshot) -> Node {
-    let packs = snapshot.filtered_library();
     let mut container = Node::new(Tag::Scroll)
         .full()
         .scroll("y")
         .maxh(LIB_MAX_HEIGHT)
         .column()
         .gap(GAP_XS);
-    for pack in &packs {
+    for pack in &snapshot.library {
         container = container.child(chapter_row(snapshot, pack));
     }
-    if packs.is_empty() {
-        container = container.child(empty("这条路线还没有章节"));
+    if snapshot.library.is_empty() {
+        container = container.child(empty("暂无补全资源包"));
     }
 
-    let hint = match snapshot.line_filter.as_deref() {
-        Some(line) => format!("{line} · {} 章", packs.len()),
-        None => format!("{} 章", packs.len()),
-    };
-    section("章节列表", Some(hint)).child(container)
+    let hint = format!("{} 个资源包", snapshot.library.len());
+    section("资源包", Some(hint)).child(container)
 }
 
 /// 每章一行：序号砖 + 标题/元信息 + 状态/动作。
@@ -129,7 +105,7 @@ fn chapter_list(snapshot: &Snapshot) -> Node {
 /// 现在每个元素只干一件事：序号砖 36×36 + `shrink(0)`；文字列 `grow(1)/shrink(1)` 是
 /// 唯一允许变窄的东西；行内按钮 `shrink(0)`；行内 `gap` 用 `GAP`(12)。
 fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
-    let (_, line_color) = chapter_line(&pack.title);
+    let line_color = LINE_COMMON;
     // 手环断点指向的这一章：按钮从「同步/重传」换成「继续」，行描边用品牌粉挑出来 ——
     // 重连后用户要找的就是这一行（「重新连接手表后没有继续按钮」的原话诉求）。
     let is_resume = snapshot.resume_pack_number() == Some(pack.number);
@@ -143,7 +119,15 @@ fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
         .align("center")
         .justify("center")
         .bg(&alpha(line_color, "22"))
-        .child(label(pack.number.to_string(), SIZE_BODY, line_color).weight(700));
+        .child(label(
+            if pack.number == 0 {
+                "包".to_string()
+            } else {
+                pack.number.to_string()
+            },
+            SIZE_BODY,
+            line_color,
+        ).weight(700));
 
     let mut title_row = Node::new(Tag::Div)
         .row()
@@ -213,8 +197,8 @@ fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
         .child(action)
 }
 
-/// 注册表里有、但 `pack.txt` 读不出来的章节。**不许静默**：`scan` 只读、不剔除，
-/// 所以「手环上真没装这一章」和「注册表里那条读不出来」必须能分清。
+/// 注册表里有、但 `pack.txt` 读不出来的资源包。**不许静默**：`scan` 只读、不剔除，
+/// 所以「手环上真没装」和「注册表里的包读不出来」必须能分清。
 fn broken_notice(snapshot: &Snapshot) -> Node {
     if snapshot.installed_broken.is_empty() {
         return Node::new(Tag::Div).full().column();
@@ -240,7 +224,7 @@ fn broken_notice(snapshot: &Snapshot) -> Node {
         )
         .child(label(names, SIZE_SMALL, TEXT_SUB))
         .child(label(
-            "这些章节在手环上还有登记，但包内容读不出来。重新同步一次这一章就能恢复。",
+            "这些资源包在手环上还有登记，但内容读不出来。重新同步即可恢复。",
             SIZE_SMALL,
             TEXT_DIM,
         ))
@@ -285,11 +269,11 @@ fn legacy_notice(snapshot: &Snapshot) -> Node {
         ))
 }
 
-/// 手环上已安装的章节（+ 刷新入口 + 旧版本残留说明）。
+/// 手环上已安装的资源包（+ 刷新入口 + 旧版本残留说明）。
 fn installed_section(snapshot: &Snapshot) -> Node {
     let hint = format!(
-        "{} 章 · {}",
-        snapshot.installed_count(),
+        "{} 条记录 · {}",
+        snapshot.installed.len(),
         human_bytes(snapshot.installed_bytes())
     );
     let refresh = quiet_button(
@@ -298,10 +282,10 @@ fn installed_section(snapshot: &Snapshot) -> Node {
         snapshot.device.connected && snapshot.device.alive,
         snapshot,
     );
-    let card = section_with_action("手环已安装章节", Some(hint), refresh);
+    let card = section_with_action("手环已安装资源包", Some(hint), refresh);
 
     if snapshot.installed.is_empty() {
-        return card.child(empty("手环上一章都没有，同步第一章就会出现在这里"));
+        return card.child(empty("手环上还没有补全资源包"));
     }
 
     let mut container = Node::new(Tag::Scroll)
@@ -317,10 +301,10 @@ fn installed_section(snapshot: &Snapshot) -> Node {
     let stale = snapshot.stale_installed().len();
     let note = if stale > 0 {
         format!(
-            "标「旧版本」的 {stale} 条不在当前插件的章节表里。删掉再重新同步，就不会和新章节混在一起；删的只是手环上那份，插件里还有副本。"
+            "标「旧版本」的 {stale} 条不在当前插件的资源包清单里。删掉再重新同步，就不会和新资源混在一起；删的只是手环上那份，插件里还有副本。"
         )
     } else {
-        "删掉的只是手环上那份，插件里的副本还在，随时可以重新同步。".to_string()
+        "删掉的只是手环上那份，插件里的资源包副本还在，随时可以重新同步。".to_string()
     };
     card.child(container).child(meta(note))
 }
@@ -371,33 +355,21 @@ mod tests {
     use super::*;
     use crate::demo;
 
-    /// 章节库页的文案：分组标题是「章节列表」、筛选小标题是「按路线」。
+    /// 补全包清单使用资源包文案，不再呈现旧的章节路线筛选。
     #[test]
-    fn group_title_and_filter_caption_use_the_new_wording() {
+    fn single_supplementary_pack_uses_resource_wording_without_route_filters() {
         let texts = render(&demo()).texts().join(" | ");
-        assert!(texts.contains("章节列表"), "{texts}");
-        assert!(texts.contains("按路线"), "{texts}");
+        assert!(texts.contains("资源库"), "{texts}");
+        assert!(texts.contains("资源包"), "{texts}");
+        assert!(texts.contains("补全资源包"), "{texts}");
+        assert!(texts.contains("1054 个文件"), "{texts}");
+        assert!(!texts.contains("按路线"), "{texts}");
         assert!(!texts.contains("内置章节"), "{texts}");
         assert!(!texts.contains("按线路看"), "{texts}");
-    }
-
-    /// 线路筛选条**横向可滚动**，每一项都 `shrink(0)`（窄窗里只滚不裁）。
-    #[test]
-    fn line_filter_scrolls_sideways_and_never_squeezes_its_items() {
         let tree = render(&demo());
-        let areas = tree.find(|node| node.tag == Tag::Scroll && node.get("scroll") == Some("x"));
-        assert!(!areas.is_empty(), "线路筛选条必须包在一层横向滚动区里");
-        let bar = areas
-            .iter()
-            .find_map(|area| {
-                area.children
-                    .first()
-                    .filter(|bar| bar.children.len() == LINES.len() + 1)
-            })
-            .expect("滚动区里应该有分段控件本体");
-        for item in &bar.children {
-            assert_eq!(item.get("shrink"), Some("0"), "每一项都不能被 flex 压窄");
-        }
+        let horizontal_scrolls =
+            tree.find(|node| node.tag == Tag::Scroll && node.get("scroll") == Some("x"));
+        assert!(horizontal_scrolls.is_empty(), "单个补全包不需要路线筛选条");
     }
 
     /// 章节行：序号砖与行内按钮 `shrink(0)`、文字列 `grow(1)`、**没有 `minw(180)`**。
@@ -555,6 +527,10 @@ mod tests {
         // 同上：置空传输，才能验证「非 legacy 时同步按钮是活的」。
         snapshot.transfer = None;
         snapshot.band_version = "2.0.0".into();
+        snapshot.library[0].installed = false;
+        snapshot
+            .installed
+            .retain(|record| record.id != snapshot.library[0].id);
         let tree = render(&snapshot);
         let texts = tree.texts().join(" | ");
         assert!(!texts.contains("游戏版本过旧"), "{texts}");

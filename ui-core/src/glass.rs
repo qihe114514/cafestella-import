@@ -524,7 +524,7 @@ fn transfer_task(snapshot: &Snapshot) -> Option<Node> {
         );
         let queue = snapshot.queue.len();
         let queue_note = if queue > 0 {
-            format!(" · 队列 {} 章", queue)
+            format!(" · 队列 {} 个资源包", queue)
         } else {
             String::new()
         };
@@ -534,7 +534,7 @@ fn transfer_task(snapshot: &Snapshot) -> Option<Node> {
             format!("已发导入请求，正在等手环确认…{queue_note}")
         } else if queue > 0 {
             format!(
-                "{} · 剩余 {} · 队列 {} 章",
+                "{} · 剩余 {} · 队列 {} 个资源包",
                 transfer.speed_label(),
                 transfer.eta_label(),
                 queue
@@ -710,6 +710,7 @@ pub fn shell(snapshot: &Snapshot, content: Node) -> Node {
         .gap(GAP_LG)
         .pad_y(PAGE_PAD_Y)
         .child(top_bar(snapshot))
+        .child(ghost_button("返回主界面", super::actions::BACK_TO_LANDING, true, snapshot))
         .child(device_bar(snapshot));
     if let Some(task) = transfer_task(snapshot) {
         root = root.child(task);
@@ -790,16 +791,17 @@ mod tests {
         assert!(!root.has("transition"), "外壳不许再挂切页过渡");
         assert!(!root.has("opacity"), "外壳不许再切成半透明");
 
-        // 顶栏 + 设备条 + 导航 + 内容（都是外壳的直接子节点；传输条只在有传输时追加）。
-        assert_eq!(root.children.len(), 4);
+        // 顶栏、返回入口、设备条、导航与内容。
+        assert_eq!(root.children.len(), 5);
+        assert_eq!(root.children[1].get("on.click"), Some(super::super::actions::BACK_TO_LANDING));
         assert_eq!(
-            root.children[3].get("marker"),
+            root.children[4].get("marker"),
             Some("content"),
             "内容必须是外壳的直接子节点"
         );
         // 设备条必须排在导航之前（常驻在页面最上方）。
         assert!(
-            root.children[1].texts().contains(&"连接设备"),
+            root.children[2].texts().contains(&"连接设备"),
             "设备条要在导航之上"
         );
     }
@@ -844,7 +846,7 @@ mod tests {
         );
     }
 
-    /// 传输中：顶部传输任务卡（章节 + 大号百分比 + 队列）与设备条同时存在，
+    /// 传输中：顶部传输任务卡（资源包 + 大号百分比）与设备条同时存在，
     /// 而且**任务卡在导航之上** —— 这是 v2 重构的核心诉求：
     /// 「传输进度放在页面最下方干什么？都看不到」。
     #[test]
@@ -856,9 +858,10 @@ mod tests {
             texts.iter().any(|text| *text == "33%"),
             "传输卡要显示百分比：{texts:?}"
         );
+        assert!(texts.contains(&"补全资源包"), "任务卡要显示资源包：{texts:?}");
         assert!(
-            texts.iter().any(|text| text.contains("队列")),
-            "要带上队列：{texts:?}"
+            texts.iter().any(|text| text.contains("正在等手环确认")),
+            "任务卡要显示等待状态：{texts:?}"
         );
         assert!(
             texts.contains(&"打开游戏"),
@@ -991,7 +994,7 @@ mod tests {
             root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG))
                 .is_empty()
         );
-        assert_eq!(root.children.len(), 4, "顶栏 + 设备条 + 导航 + 内容");
+        assert_eq!(root.children.len(), 5, "顶栏 + 面板入口 + 设备条 + 导航 + 内容");
     }
 
     #[test]
@@ -1222,6 +1225,7 @@ mod tests {
             title: "共通线1·归乡".into(),
             minutes: 54,
             bytes: 735_837,
+            files: 21,
             scenes: 41,
             dialogues: 1066,
             installed: true,

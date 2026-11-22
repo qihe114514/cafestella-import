@@ -88,6 +88,27 @@ fn cloud_card(snapshot: &Snapshot) -> Node {
         SIZE_SMALL,
         kind.color(),
     ));
+    if snapshot.cloud_migration_pending {
+        card = card.child(label(
+            "账号已切换。确认前不会同步；确认后会将当前手环存档迁入新账号。",
+            SIZE_TINY,
+            WARN,
+        ));
+        if snapshot.cloud_migration_ready {
+            card = card.child(primary_button(
+                "确认迁移手环存档",
+                actions::CLOUD_MIGRATE,
+                true,
+                snapshot,
+            ));
+        } else {
+            card = card.child(label(
+                "先完成 AstroBox 授权与 QQ 绑定，再确认迁移。",
+                SIZE_TINY,
+                TEXT_DIM,
+            ));
+        }
+    }
     if !snapshot.cloud_code.is_empty() && matches!(snapshot.cloud_phase.as_str(), "waiting-binding")
     {
         card = card
@@ -116,11 +137,11 @@ fn cloud_card(snapshot: &Snapshot) -> Node {
                 true,
                 snapshot,
             ));
-    } else {
+    } else if !snapshot.cloud_migration_pending {
         buttons = buttons.child(accent_chip("立即同步", actions::CLOUD_SYNC, true, snapshot));
     }
     card.child(buttons).child(label(
-        "云同步失败不影响手环本地游戏、章节包推送和手动导入导出。",
+        "云同步失败不影响手环本地游戏、补全资源包推送和手动导入导出。",
         SIZE_TINY,
         TEXT_DIM,
     ))
@@ -139,7 +160,7 @@ fn auto_card(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
     } else if rows.is_empty() {
         ("手环上还没有存档", StatusKind::Info)
     } else if missing > 0 {
-        ("有存档的章节未安装", StatusKind::Warn)
+        ("有存档所需资源未安装", StatusKind::Warn)
     } else {
         ("可以读档", StatusKind::Good)
     };
@@ -160,11 +181,11 @@ fn auto_card(snapshot: &Snapshot, rows: &[SaveSlotView]) -> Node {
     if !snapshot.saves_notice.is_empty() {
         card = card.child(label(snapshot.saves_notice.clone(), SIZE_TINY, TEXT_SUB));
     }
-    // 「有 N 条存档的章节没装」这句在旧代游戏下**不说**：它教用户「去推送页同步那一章」，
+    // 「有 N 条存档所需资源没装」这句在旧代游戏下**不说**：推送入口正被拦着，
     // 而旧代下同步入口正被拦着（上面那张卡就是原因），两句话互相打架。
     if missing > 0 && !snapshot.band_game_legacy {
         card = card.child(label(
-            format!("有 {missing} 条存档所在的章节还没装到手环上：先在「推送」页同步那一章，再回来读档。"),
+            format!("有 {missing} 条存档所需资源还没装到手环上：先在「推送」页同步补全资源包，再回来读档。"),
             SIZE_TINY,
             WARN,
         ));
@@ -317,7 +338,7 @@ fn slot_row(snapshot: &Snapshot, save: &SaveSlotView, title: &str) -> Node {
         .transition(TRANSITION)
         .hover(&hover_key(&row_id))
         .child(text)
-        .child_if(save.missing, badge("需先装章节", WARN, WARN_BG))
+        .child_if(save.missing, badge("需先装资源包", WARN, WARN_BG))
         .child(action_row)
 }
 
@@ -633,6 +654,20 @@ mod tests {
     }
 
     #[test]
+    fn account_switch_requires_explicit_save_migration_confirmation() {
+        let mut snapshot = page_with_saves();
+        snapshot.cloud_phase = "synced".into();
+        snapshot.cloud_migration_pending = true;
+        snapshot.cloud_migration_ready = true;
+        let tree = render(&snapshot);
+        let texts = tree.texts();
+        assert!(texts.contains(&"确认迁移手环存档"));
+        assert!(texts.iter().any(|text| text.contains("确认前不会同步")));
+        assert!(tree.find(|node| node.get("on.click") == Some("cloud-migrate")).len() == 1);
+        assert!(tree.find(|node| node.get("on.click") == Some("cloud-sync")).is_empty());
+    }
+
+    #[test]
     fn confirming_a_slot_swaps_the_row_actions() {
         let mut snapshot = page_with_saves();
         snapshot.confirm_delete_save = Some("1".into());
@@ -711,10 +746,10 @@ mod tests {
             1,
             "刷新保留"
         );
-        // 夹具里有多条存档的章节没装，但旧代下**不许**再教「去推送页同步那一章」——
+        // 夹具里有多条存档所需资源没装，但旧代下**不许**再教用户去推送——
         // 同步入口正被拦着，那句话与上面的卡互相打架。
         assert!(
-            !texts.iter().any(|t| t.contains("先在「推送」页同步那一章")),
+            !texts.iter().any(|t| t.contains("先在「推送」页同步补全资源包")),
             "{texts:?}"
         );
     }

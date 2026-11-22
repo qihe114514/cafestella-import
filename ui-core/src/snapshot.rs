@@ -261,8 +261,8 @@ impl SessionStage {
             SessionStage::ChannelRegistered => "回包通道已就绪",
             SessionStage::AppAlive => "手环应用已响应",
             SessionStage::Handshaked => "能力协商完成",
-            SessionStage::CatalogReady => "章节列表已同步",
-            SessionStage::Transferring => "章节同步中",
+            SessionStage::CatalogReady => "资源包清单已读取",
+            SessionStage::Transferring => "资源包同步中",
         }
     }
 
@@ -275,8 +275,8 @@ impl SessionStage {
                 "正在等手环应用响应（没反应就在手环上打开《星光咖啡馆与死神之蝶》）"
             }
             SessionStage::AppAlive => "正在协商版本与能力…",
-            SessionStage::Handshaked => "正在读取手环上已安装的章节…",
-            SessionStage::CatalogReady => "可以点某一章的「同步」了",
+            SessionStage::Handshaked => "正在读取手环上已安装的资源包…",
+            SessionStage::CatalogReady => "可以同步补全资源包了",
             SessionStage::Transferring => "传输中，请把手环停在《星光咖啡馆与死神之蝶》页面",
         }
     }
@@ -424,6 +424,7 @@ pub struct PackView {
     pub title: String,
     pub minutes: usize,
     pub bytes: usize,
+    pub files: usize,
     pub scenes: usize,
     pub dialogues: usize,
     pub installed: bool,
@@ -457,6 +458,13 @@ impl PackView {
     /// **一行说完**：上一版分两行（「阅读约 54 分钟 · 736 KB · 41 幕」+「共通线 · 1066 句对白」），
     /// 15 行列表就是 30 行小字。线路名不进这一行 —— 行首的序号砖已经用颜色在标线路了。
     pub fn meta_line(&self) -> String {
+        if self.minutes == 0 && self.scenes == 0 && self.dialogues == 0 {
+            return format!(
+                "{} 个文件 · {}",
+                self.files,
+                super::human_bytes(self.bytes)
+            );
+        }
         format!(
             "{} · {} · {} 幕 · {} 句",
             self.minutes_label(),
@@ -469,6 +477,29 @@ impl PackView {
     /// 是否属于当前线路筛选。
     pub fn in_line(&self, filter: Option<&str>) -> bool {
         filter.is_none_or(|line| super::theme::chapter_line(&self.title).0 == line)
+    }
+}
+
+#[cfg(test)]
+mod pack_view_tests {
+    use super::PackView;
+
+    #[test]
+    fn supplementary_pack_meta_uses_file_count_and_size() {
+        let view = PackView {
+            number: 0,
+            id: "成人资源1".into(),
+            title: "补全资源包".into(),
+            minutes: 0,
+            bytes: 17_009_182,
+            files: 1054,
+            scenes: 0,
+            dialogues: 0,
+            installed: false,
+            queued: false,
+            active: false,
+        };
+        assert_eq!(view.meta_line(), "1054 个文件 · 16.22 MB");
     }
 }
 
@@ -881,6 +912,7 @@ impl Limits {
 /// 一页需要的全部数据。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    pub native_ui: bool,
     pub page: Page,
     pub version: String,
     /// 连接走到了哪一步。推送页的分段进度条按它点亮。
@@ -963,6 +995,8 @@ pub struct Snapshot {
     pub save_import: Option<SaveImportView>,
     pub cloud_phase: String,
     pub cloud_detail: String,
+    pub cloud_migration_pending: bool,
+    pub cloud_migration_ready: bool,
     pub cloud_account_name: String,
     pub cloud_qq: String,
     pub cloud_code: String,
@@ -992,6 +1026,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            native_ui: false,
             stage: SessionStage::Idle,
             error: None,
             installed_broken: Vec::new(),
@@ -1030,6 +1065,8 @@ impl Default for Snapshot {
             save_import: None,
             cloud_phase: "loading".into(),
             cloud_detail: String::new(),
+            cloud_migration_pending: false,
+            cloud_migration_ready: false,
             cloud_account_name: String::new(),
             cloud_qq: String::new(),
             cloud_code: String::new(),
@@ -1050,10 +1087,10 @@ impl Default for Snapshot {
 
 impl Snapshot {
     pub fn installed_count(&self) -> usize {
-        self.installed.len()
+        self.installed.iter().filter(|record| !record.stale).count()
     }
 
-    /// 还没装到手环的内置章节数。
+    /// 还没装到手环的资源包数。
     pub fn pending_count(&self) -> usize {
         self.library.iter().filter(|pack| !pack.installed).count()
     }
@@ -1095,7 +1132,7 @@ impl Snapshot {
         format!("{:.1}", self.pending_minutes() as f64 / 60.0)
     }
 
-    /// 旧版本残留的已安装章节。
+    /// 旧版本残留的已安装资源包。
     pub fn stale_installed(&self) -> Vec<&InstalledView> {
         self.installed
             .iter()
@@ -1129,7 +1166,7 @@ impl Snapshot {
     pub fn is_pressed(&self, action: &str) -> bool {
         self.pressed.as_deref() == Some(action)
     }
-    /// 按线路筛选后的章节。
+    /// 按线路筛选后的资源包。
     pub fn filtered_library(&self) -> Vec<&PackView> {
         self.library
             .iter()
@@ -1163,7 +1200,7 @@ impl Snapshot {
     /// **每次调用都现算**，输入只有两样：
     /// - [`Snapshot::save_auto`] / [`Snapshot::save_slots`] —— 手环回包的**原始**对象；
     /// - [`Snapshot::installed`] —— **当前**的已安装章节列表（顶栏那句
-    ///   「已连接 · N/15 章已安装」读的就是同一份）。
+    ///   「已连接 · 已装 N/M 个资源包」读的就是同一份）。
     ///
     /// 判定本身也只有一份实现（[`crate::saves::band_rows`] → `SaveSlotView::from_json`），
     /// 所以「手环上装了哪几章」这一个事实，只会有一个结论。
@@ -1223,10 +1260,10 @@ impl Snapshot {
     /// 就说清依据是「没有回应版本查询」。
     pub fn band_game_legacy_hint(&self) -> String {
         if self.band_version.is_empty() {
-            "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包".into()
+            "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与资源包格式都已更换，旧版读不了新资源包".into()
         } else {
             format!(
-                "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（v{}）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包",
+                "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（v{}）。2.0 起存档结构与资源包格式都已更换，旧版读不了新资源包",
                 self.band_version
             )
         }
@@ -1296,11 +1333,11 @@ impl Snapshot {
     /// 页面标题右侧的一句话状态。
     pub fn head_line(&self) -> String {
         if self.library.is_empty() {
-            return "章节包不可用".into();
+            return "资源包不可用".into();
         }
         if self.device.connected && self.device.alive {
             format!(
-                "已连接 · {}/{} 章已安装",
+                "已连接 · 已装 {}/{} 个资源包",
                 self.installed_count(),
                 self.library.len()
             )
@@ -1311,16 +1348,16 @@ impl Snapshot {
         }
     }
 
-    /// 推送页「章节库」卡片里「接下来」那一行：**只挑最要紧的一件事**，一句话说清。
+    /// 推送页「资源库」卡片里「接下来」那一行：**只挑最要紧的一件事**，一句话说清。
     ///
-    /// 上一版这里是一张列了 3~5 条的清单（未装章节、传输中提醒、未完成传输、队列），
+    /// 上一版这里是一张列了 3~5 条的清单（未装资源、传输中提醒、未完成传输、队列），
     /// 每条都带颜色圆点，读起来像日志而不像建议。实际上这四件事里**永远只有第一件**
     /// 需要用户动手，其余的等它变成第一件时再说。
     pub fn next_step(&self) -> (StatusKind, String) {
         if !self.library_error.is_empty() {
             return (
                 StatusKind::Bad,
-                "插件里的章节包读不出来，重装一次插件试试".into(),
+                "插件里的补全资源包读不出来，重装一次插件试试".into(),
             );
         }
         if !self.device.connected {
@@ -1332,20 +1369,20 @@ impl Snapshot {
                 "在手环上打开《星光咖啡馆与死神之蝶》，这里就会自动接上".into(),
             );
         }
-        // 旧代游戏排在「还有几章没同步」前面：它连一章都同步不了，先解决版本问题。
+        // 旧代游戏排在「还有资源包没同步」前面：先解决版本问题。
         if self.band_game_legacy {
             return (
                 StatusKind::Bad,
-                "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步章节".into(),
+                "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步资源包".into(),
             );
         }
         if self.pending_count() > 0 {
             return (
                 StatusKind::Info,
-                format!("还有 {} 章没同步到手环", self.pending_count()),
+                format!("还有 {} 个资源包没同步到手环", self.pending_count()),
             );
         }
-        (StatusKind::Good, "章节都装好了，去手环上开玩吧".into())
+        (StatusKind::Good, "资源包都装好了，去手环上开玩吧".into())
     }
 
     /// 章节号 → 标题，用于队列显示。
@@ -1353,7 +1390,7 @@ impl Snapshot {
         self.library
             .iter()
             .find(|pack| pack.number == number)
-            .map_or_else(|| format!("第 {number} 章"), |pack| pack.title.clone())
+            .map_or_else(|| format!("资源包 {number}"), |pack| pack.title.clone())
     }
 }
 
@@ -1368,6 +1405,7 @@ mod tests {
             title: format!("第{number}章"),
             minutes,
             bytes,
+            files: 100,
             scenes: 10,
             dialogues: 100,
             installed,
@@ -1544,7 +1582,7 @@ mod tests {
         snapshot.device.alive = true;
         let (kind, text) = snapshot.next_step();
         assert_eq!(kind, StatusKind::Info);
-        assert!(text.contains("还有 1 章没同步"), "{text}");
+        assert!(text.contains("还有 1 个资源包没同步"), "{text}");
 
         // ⑤ 都装好了：手环记录里有它，章节行上的「已装」标记也跟着翻过来
         //    （`pending_count()` 读的是**章节自己的 `installed` 标记**，插件侧每次拍快照
