@@ -25,13 +25,25 @@ pub fn render(snapshot: &Snapshot) -> Node {
                 snapshot.status_kind.color(),
             ));
         }
-        return landing
-            .child(glass::primary_button(
-                "打开控制面板",
-                super::actions::OPEN_PANEL,
+        landing = landing.child(glass::primary_button(
+            if snapshot.panel_probe_pending {
+                "正在探测手环…"
+            } else {
+                "打开控制面板"
+            },
+            super::actions::OPEN_PANEL,
+            !snapshot.panel_probe_pending,
+            snapshot,
+        ));
+        if snapshot.probe_send_failed {
+            landing = landing.child(glass::ghost_button(
+                "仍然打开",
+                super::actions::OPEN_PANEL_ANYWAY,
                 true,
                 snapshot,
-            ))
+            ));
+        }
+        return landing
             .child(glass::note("如果打不开控制面板，再使用原生页面"))
             .child(glass::ghost_button(
                 "改用原生界面",
@@ -94,6 +106,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn landing_shows_still_open_button_after_probe_send_failure() {
+        let mut snapshot = Snapshot::default();
+        assert!(!render(&snapshot).texts().contains(&"仍然打开"));
+        snapshot.panel_probe_pending = true;
+        let waiting = render(&snapshot);
+        assert!(waiting.texts().contains(&"正在探测手环…"));
+        assert!(
+            waiting
+                .find(|node| node.get("on.click") == Some(actions::OPEN_PANEL))
+                .is_empty()
+        );
+        assert!(!waiting.texts().contains(&"仍然打开"));
+
+        snapshot.panel_probe_pending = false;
+        snapshot.probe_send_failed = true;
+        let landing = render(&snapshot);
+        assert!(landing.texts().contains(&"仍然打开"));
+        assert_eq!(
+            landing
+                .find(|node| node.get("on.click") == Some(actions::OPEN_PANEL_ANYWAY))
+                .len(),
+            1
+        );
+        assert_eq!(
+            actions::parse(actions::OPEN_PANEL_ANYWAY),
+            Some(Action::OpenPanelAnyway)
+        );
     }
 
     #[test]

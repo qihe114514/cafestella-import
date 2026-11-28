@@ -28,12 +28,12 @@ test('both API calls use fragment token and fragment is removed', async () => {
   }
   assert.match(server, /panel_auth::api_allowed\(&request\.path, &token, header\(&request, "x-stella-token"\)\)/);
 });
-test('opening the panel requests device access before browser access', () => {
-  const action = plugin.match(/Action::OpenPanel => \{([\s\S]*?)\n\s{12}\}/)?.[1] || '';
-  const devicePermission = action.indexOf('get_connected_device_list');
-  const browserPermission = action.indexOf('server::reopen()');
-  assert.ok(devicePermission >= 0, 'device access must be requested');
-  assert.ok(browserPermission > devicePermission, 'browser must open after device access resolves');
+test('normal panel opening checks probe delivery and the fallback skips it', () => {
+  assert.match(plugin, /async fn send_panel_probe\(\)[\s\S]*get_connected_device_list\(\),[\s\S]*查询在线手环超时[\s\S]*send_message\(&device\.addr, &payload\)/);
+  assert.match(plugin, /let result = send_panel_probe\(\)\.await;[\s\S]*state\.probe_send_failed = result\.is_err\(\);[\s\S]*if let Err\(message\) = result \{\s*set_status\(StatusKind::Warn, message\);\s*render\(\);\s*\} else \{\s*server::reopen\(\)\.await;/);
+  assert.match(plugin, /Action::OpenPanel => open_panel_after_probe\(\)\.await,/);
+  assert.match(plugin, /Action::OpenPanelAnyway => \{\s*if update\(\|state\| !state\.native_ui && state\.probe_send_failed\) \{\s*server::reopen\(\)\.await;/);
+  assert.match(server, /matches!\(action, Action::OpenPanel \| Action::OpenPanelAnyway/);
 });
 test('device alive changes signature and enables sync', () => {
   const {context} = setup();

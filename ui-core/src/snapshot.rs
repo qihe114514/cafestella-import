@@ -912,6 +912,8 @@ impl Limits {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub native_ui: bool,
+    pub probe_send_failed: bool,
+    pub panel_probe_pending: bool,
     pub page: Page,
     pub version: String,
     /// 连接走到了哪一步。推送页的分段进度条按它点亮。
@@ -1027,6 +1029,8 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             native_ui: false,
+            probe_send_failed: false,
+            panel_probe_pending: false,
             stage: SessionStage::Idle,
             error: None,
             installed_broken: Vec::new(),

@@ -79,7 +79,7 @@ pub async fn handle(id: u32, request: http_server::Request) -> http_server::Resp
                 _ => {}
             }
             let Some(action) = parse_action(id.trim()) else { return response(400, "text/plain", b"bad action") };
-            if matches!(action, Action::OpenPanel | Action::UseNative | Action::BackToLanding | Action::Hover(_) | Action::Press(_)) { return response(400, "text/plain", b"bad action"); }
+            if matches!(action, Action::OpenPanel | Action::OpenPanelAnyway | Action::UseNative | Action::BackToLanding | Action::Hover(_) | Action::Press(_)) { return response(400, "text/plain", b"bad action"); }
             if let Action::SavesConfirmDelete(slot) = &action {
                 let key = slot.map_or_else(|| "auto".to_string(), |n| n.to_string());
                 if snapshot().confirm_delete_save.as_deref() != Some(key.as_str()) {

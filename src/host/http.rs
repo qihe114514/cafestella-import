@@ -5,7 +5,7 @@ use wasip3::http::{client, types};
 use wasip3::{wit_future, wit_stream};
 
 #[path = "deadline.rs"]
-mod deadline;
+pub(super) mod deadline;
 
 const TOTAL_TIMEOUT_NS: u64 = 60_000_000_000;
 

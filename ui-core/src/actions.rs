@@ -8,6 +8,7 @@ use super::snapshot::{LogFilter, NAV_PREFIX, Page, TransferMode};
 use super::theme::LINES;
 
 pub const OPEN_PANEL: &str = "open-panel";
+pub const OPEN_PANEL_ANYWAY: &str = "open-panel-anyway";
 pub const USE_NATIVE: &str = "use-native";
 pub const BACK_TO_LANDING: &str = "back-to-landing";
 pub const CONNECT: &str = "connect";
@@ -128,6 +129,7 @@ pub fn press_id(action: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenPanel,
+    OpenPanelAnyway,
     UseNative,
     BackToLanding,
     /// 切换页面。
@@ -311,6 +313,7 @@ pub fn parse(id: &str) -> Option<Action> {
     }
     match id {
         OPEN_PANEL => Some(Action::OpenPanel),
+        OPEN_PANEL_ANYWAY => Some(Action::OpenPanelAnyway),
         USE_NATIVE => Some(Action::UseNative),
         BACK_TO_LANDING => Some(Action::BackToLanding),
         CONNECT => Some(Action::Connect),

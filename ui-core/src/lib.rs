@@ -161,6 +161,8 @@ pub fn demo() -> Snapshot {
 
     Snapshot {
         native_ui: true,
+        probe_send_failed: false,
+        panel_probe_pending: false,
         // 预览夹具：展示「已连上、资源包清单也拿到了」这一档（分段条 6/7），
         // 这样界面树导出后能直接看到进度条的点亮效果。
         stage: SessionStage::CatalogReady,

@@ -340,6 +340,7 @@ mod host {
     mod web;
 
     const PACKAGE_NAME: &str = "cn.cafestella.qihe";
+    const PANEL_PROBE_TIMEOUT_NS: u64 = 5_000_000_000;
     async fn send_message(addr: &str, payload: &str) -> Result<(), String> {
         psys_host::interconnect::send_qaic_message(
             addr.to_string(),
@@ -478,6 +479,8 @@ mod host {
     struct State {
         element_id: Option<String>,
         native_ui: bool,
+        probe_send_failed: bool,
+        panel_probe_pending: bool,
         version: String,
         device_addr: String,
         device_name: String,
@@ -584,6 +587,8 @@ mod host {
             Mutex::new(State {
                 element_id: None,
                 native_ui: false,
+                probe_send_failed: false,
+                panel_probe_pending: false,
                 version: String::new(),
                 device_addr: String::new(),
                 device_name: String::new(),
@@ -1705,6 +1710,8 @@ mod host {
         let (log_warns, log_errors) = logger::counts();
         Snapshot {
             native_ui: current.native_ui,
+            probe_send_failed: current.probe_send_failed,
+            panel_probe_pending: current.panel_probe_pending,
             page: current.page,
             version: current.version.clone(),
             stage: current.stage,
@@ -3332,9 +3339,10 @@ mod host {
     }
     async fn request_ping() {
         let id = format!("ping-{}", now_ms());
-        let payload =
-            json!({ "type": "stella.app.ping", "requestId": id, "t": now_ms() as u64 }).to_string();
-        dispatch_request(RequestKind::Ping, payload, id, true).await;
+        dispatch_request(RequestKind::Ping, ping_payload(&id), id, true).await;
+    }
+    fn ping_payload(id: &str) -> String {
+        json!({ "type": "stella.app.ping", "requestId": id, "t": now_ms() as u64 }).to_string()
     }
     fn mark_alive() {
         let now = now_ms();
@@ -5373,12 +5381,73 @@ mod host {
         handle_timer(&json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string())
             .await;
     }
+    async fn send_panel_probe() -> Result<(), &'static str> {
+        let deadline = wasip3::clocks::monotonic_clock::now().saturating_add(PANEL_PROBE_TIMEOUT_NS);
+        let devices = match http::deadline::until_deadline(
+            psys_host::device::get_connected_device_list(),
+            wasip3::clocks::monotonic_clock::wait_until(deadline),
+        )
+        .await
+        {
+            Some(devices) => devices,
+            None => return Err("查询在线手环超时，未能发送探测。"),
+        };
+        let current_addr = update(|state| state.device_addr.clone());
+        let device = devices
+            .iter()
+            .find(|device| device.addr == current_addr)
+            .or_else(|| devices.first())
+            .ok_or("没有找到在线手环，未能发送探测。")?;
+        let payload = ping_payload(&format!("panel-probe-{}", now_ms()));
+        let deadline = wasip3::clocks::monotonic_clock::now().saturating_add(PANEL_PROBE_TIMEOUT_NS);
+        match http::deadline::until_deadline(
+            send_message(&device.addr, &payload),
+            wasip3::clocks::monotonic_clock::wait_until(deadline),
+        )
+        .await
+        {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err("未能向手环发送探测。"),
+            None => Err("向手环发送探测超时。"),
+        }
+    }
+    async fn open_panel_after_probe() {
+        let started = update(|state| {
+            if state.native_ui || state.panel_probe_pending {
+                return false;
+            }
+            state.panel_probe_pending = true;
+            state.probe_send_failed = false;
+            true
+        });
+        if !started {
+            return;
+        }
+        set_status(StatusKind::Info, "正在向手环发送探测…");
+        render();
+        let result = send_panel_probe().await;
+        let on_landing = update(|state| {
+            state.panel_probe_pending = false;
+            state.probe_send_failed = result.is_err();
+            !state.native_ui
+        });
+        if !on_landing {
+            return;
+        }
+        if let Err(message) = result {
+            set_status(StatusKind::Warn, message);
+            render();
+        } else {
+            server::reopen().await;
+        }
+    }
     async fn handle_action(action: Action) {
         match action {
-            Action::OpenPanel => {
-                // Resolve the device permission prompt before the browser can cover it.
-                let _ = psys_host::device::get_connected_device_list().await;
-                server::reopen().await;
+            Action::OpenPanel => open_panel_after_probe().await,
+            Action::OpenPanelAnyway => {
+                if update(|state| !state.native_ui && state.probe_send_failed) {
+                    server::reopen().await;
+                }
             }
             Action::UseNative | Action::BackToLanding => {
                 update(|state| {
