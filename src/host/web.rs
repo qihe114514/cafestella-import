@@ -150,6 +150,7 @@ pub fn snapshot_json(s: &Snapshot) -> Value {
         "installed": s.installed.iter().map(installed_json).collect::<Vec<_>>(),
         "installedBroken": s.installed_broken,
         "transfer": s.transfer.as_ref().map(transfer_json),
+        "verifyingInstall": s.verifying_install,
         "resume": s.resume.as_ref().map(resume_json),
         "resumeChecking": s.resume_checking,
         "cacheBytes": s.cache_bytes,

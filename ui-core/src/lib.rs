@@ -195,6 +195,7 @@ pub fn demo() -> Snapshot {
             stalled: false,
             chunk_bytes: 8192,
         }),
+        verifying_install: false,
         resume,
         resume_checking: false,
         cache_bytes: 462_848,

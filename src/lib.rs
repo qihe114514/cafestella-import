@@ -61,8 +61,6 @@ mod pack_send_guard_tests {
 const MAX_SAVE_SLOTS: usize = 20;
 const SAVE_PROTOCOL: u32 = 1;
 const INITIAL_WINDOW: usize = TransferMode::Steady.params().initial_window;
-const LEGACY_WINDOW: usize = 3;
-const WINDOW_MARGIN: usize = 2;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -84,19 +82,8 @@ impl TransferLimits {
 fn wire_limit(params: ModeParams, chunk_bytes: usize) -> usize {
     params.wire_bytes.max(chunk_bytes.div_ceil(3) * 4 + 1024)
 }
-fn negotiated_window(mode: TransferMode, receive_window: Option<u64>, protocol: u32) -> usize {
-    if protocol < 3 {
-        return receive_window
-            .map(|value| (value as usize).saturating_sub(1).clamp(1, LEGACY_WINDOW))
-            .unwrap_or(LEGACY_WINDOW);
-    }
-    let params = mode.params();
-    match receive_window {
-        Some(value) => (value as usize)
-            .saturating_sub(WINDOW_MARGIN)
-            .clamp(2, params.window_cap),
-        None => params.initial_window.min(params.window_cap),
-    }
+fn negotiated_window(_mode: TransferMode, _receive_window: Option<u64>, _protocol: u32) -> usize {
+    1
 }
 fn ack_timeout_ms(mode: TransferMode, rtt_ms: u64) -> u64 {
     let params = mode.params();
@@ -224,11 +211,36 @@ fn keepalive_action(supports_ping: bool, beat: u32) -> Keepalive {
 fn session_loss_exhausted(stalls: u8) -> bool {
     stalls >= 8
 }
+fn busy_retry_delay_ms(attempt: u8) -> u64 {
+    1000_u64.saturating_mul(u64::from(attempt.max(1))).min(8000)
+}
+fn busy_restart_timer_matches(
+    timer_session: Option<u64>,
+    session: u64,
+    timer_request_id: &str,
+    transfer_request_id: &str,
+    started: bool,
+    connecting: bool,
+    delay_ms: u64,
+) -> bool {
+    !started
+        && !connecting
+        && delay_ms > 0
+        && timer_session == Some(session)
+        && timer_request_id == transfer_request_id
+}
 fn gap_streak_exhausted(streak: u8) -> bool {
     streak >= 12
 }
-fn pack_verified(installed: &[String], pack_id: &str) -> bool {
-    !pack_id.is_empty() && installed.iter().any(|id| id == pack_id)
+fn pack_commit_verified(
+    commit_id: Option<&str>,
+    request_id: &str,
+    complete_received: bool,
+) -> bool {
+    !request_id.is_empty() && commit_id.map_or(complete_received, |id| id == request_id)
+}
+fn ready_response_is_expected(waiting_ready: bool, ready: bool) -> bool {
+    waiting_ready && !ready
 }
 fn ready_wait_expired(deadline_ms: u128, now_ms: u128) -> bool {
     deadline_ms > 0 && now_ms > deadline_ms
@@ -265,10 +277,11 @@ mod host {
     use crate::saves::now_ms;
     use crate::{
         INITIAL_WINDOW, Keepalive, MAX_AUTO_RESUME, MAX_SAVE_SLOTS, SAVE_PROTOCOL, TransferLimits,
-        ack_timeout_ms, auto_resume_budget, effective_mode, gap_streak_exhausted,
-        hello_reports_legacy, keepalive_action, mark_first_hello_for_session, negotiated_window,
-        pack_verified, resume_index_for_bytes, resume_index_for_path, saves_capability_missing,
-        session_loss_exhausted, transfer_live, wire_limit,
+        ack_timeout_ms, auto_resume_budget, busy_restart_timer_matches, busy_retry_delay_ms,
+        effective_mode, gap_streak_exhausted, hello_reports_legacy, keepalive_action,
+        mark_first_hello_for_session, negotiated_window, pack_commit_verified,
+        ready_response_is_expected, resume_index_for_bytes, resume_index_for_path,
+        saves_capability_missing, session_loss_exhausted, transfer_live, wire_limit,
     };
     use astrobox_ng_wit::astrobox::psys_host_v4 as psys_host;
     use astrobox_ng_wit::exports::astrobox::psys_plugin_v4::{
@@ -282,11 +295,10 @@ mod host {
         SaveExportView, SaveImportView, SessionStage, Snapshot, StatusKind, TransferMode,
         TransferView, band_envelope, chunk_label, human_bytes, parse_action, refresh_steps,
     };
-    use futures::future::join_all;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::io::{Cursor, Read};
+    use std::io::{Read, Seek};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, OnceLock};
     use zip::ZipArchive;
@@ -343,7 +355,7 @@ mod host {
 
     struct PackFile {
         path: String,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
     }
     #[derive(Clone)]
     struct PackMeta {
@@ -355,10 +367,11 @@ mod host {
         total_bytes: usize,
     }
     struct TransferChunk {
-        path: String,
+        path: Arc<str>,
         append: bool,
         end: bool,
-        data: String,
+        source: Arc<Vec<u8>>,
+        offset: usize,
         bytes: usize,
     }
     struct Transfer {
@@ -382,6 +395,7 @@ mod host {
         stable_acks: usize,
         stall_count: u8,
         session_losses: u8,
+        restart_delay_ms: u64,
         gap_streak: u8,
         last_ack_ms: u128,
         last_send_ms: u128,
@@ -401,6 +415,14 @@ mod host {
         chapter_number: usize,
         bytes: usize,
         files: usize,
+        commit_request_id: Option<String>,
+    }
+    #[derive(Clone)]
+    struct InstallCheck {
+        pack_id: String,
+        transfer_id: String,
+        device_addr: String,
+        complete_received: bool,
     }
     #[derive(Clone)]
     struct ResumeInfo {
@@ -442,6 +464,7 @@ mod host {
         error: Option<ErrorView>,
         installed_broken: Vec<String>,
         reconnect_pending: bool,
+        connect_in_progress: bool,
         auto_resume: Option<(usize, String, u8, u64)>,
         library: Vec<LibraryPack>,
         library_error: String,
@@ -480,7 +503,7 @@ mod host {
         sync_protocol: u32,
         transfer_tick_armed: bool,
         restart_transfer: bool,
-        verify_pack: Option<String>,
+        verify_pack: Option<InstallCheck>,
         verify_request: Option<String>,
         verify_attempts: u8,
         supports_ping: bool,
@@ -547,6 +570,7 @@ mod host {
                 heartbeat_misses: 0,
                 last_alive_ms: 0,
                 reconnect_pending: false,
+                connect_in_progress: false,
                 auto_resume: None,
                 library: Vec::new(),
                 library_error: String::new(),
@@ -638,9 +662,14 @@ mod host {
             let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
             let running = state.cloud_running;
             let result = action(&mut state);
-            (result, running && !state.cloud_running && state.cloud_deferred_sync.is_some())
+            (
+                result,
+                running && !state.cloud_running && state.cloud_deferred_sync.is_some(),
+            )
         };
-        if wake { schedule_deferred_cloud_sync(); }
+        if wake {
+            schedule_deferred_cloud_sync();
+        }
         result
     }
     fn set_stage(stage: SessionStage) {
@@ -665,6 +694,106 @@ mod host {
     fn arm_timer(delay_ms: u64, payload: String) {
         let _ = psys_host::timer::set_timeout(delay_ms, &payload);
     }
+    fn arm_install_check(delay_ms: u64, kind: &str) {
+        let payload = update(|state| {
+            let check = state.verify_pack.as_ref()?;
+            Some(
+                json!({ "type": "stella.timer", "kind": kind, "session": state.session,
+                "transferId": check.transfer_id })
+                .to_string(),
+            )
+        });
+        if let Some(payload) = payload {
+            arm_timer(delay_ms, payload);
+        }
+    }
+    fn arm_busy_transfer_restart() {
+        let timer = update(|state| {
+            let transfer = state.transfer.as_ref().filter(|transfer| {
+                !state.connect_in_progress && !transfer.started && transfer.restart_delay_ms > 0
+            })?;
+            Some((
+                json!({ "type": "stella.timer", "kind": "restart-transfer", "session": state.session,
+                    "requestId": transfer.request_id }).to_string(),
+                transfer.restart_delay_ms,
+            ))
+        });
+        if let Some((payload, delay_ms)) = timer {
+            arm_timer(delay_ms, payload);
+        }
+    }
+    fn connection_attempt() -> Option<crate::cloud::RedeemGuard<impl FnOnce()>> {
+        let acquired = update(|state| {
+            if state.connect_in_progress {
+                return false;
+            }
+            state.connect_in_progress = true;
+            true
+        });
+        acquired.then(|| {
+            crate::cloud::RedeemGuard::new(|| {
+                update(|state| state.connect_in_progress = false);
+                arm_busy_transfer_restart();
+            })
+        })
+    }
+    fn cancel_busy_recovery() -> bool {
+        update(|state| {
+            let recovering = state.transfer.as_ref().is_some_and(|transfer| {
+                transfer.restart_delay_ms > 0
+                    || (transfer.waiting_ready && transfer.session_losses > 0)
+            });
+            if recovering {
+                state.transfer = None;
+                state.transfer_tick_armed = false;
+                state.pack_meta = None;
+                state.pack_files.clear();
+            }
+            recovering
+        })
+    }
+    fn retry_verify_registration() -> bool {
+        let retry = update(|state| {
+            if state.verify_pack.is_none() {
+                return false;
+            }
+            state.verify_attempts = state.verify_attempts.saturating_add(1);
+            if state.verify_attempts >= 3 {
+                state.verify_pack = None;
+                state.verify_request = None;
+                false
+            } else {
+                true
+            }
+        });
+        if retry {
+            arm_install_check(1500, "verify-register");
+        }
+        retry
+    }
+    fn finish_transfer(state: &mut State, complete_received: bool) {
+        state.verify_pack =
+            state
+                .pack_meta
+                .as_ref()
+                .zip(state.transfer.as_ref())
+                .map(|(meta, transfer)| InstallCheck {
+                    pack_id: meta.pack_id.clone(),
+                    transfer_id: transfer.request_id.clone(),
+                    device_addr: state.device_addr.clone(),
+                    complete_received,
+                });
+        state.transfer = None;
+        state.transfer_tick_armed = false;
+        state.pack_meta = None;
+        state.pack_files = Vec::new();
+        state.resume = None;
+        state.auto_resume = None;
+        state.verify_request = None;
+        state.verify_attempts = 0;
+        state.status = "传输完成，正在核对手环安装状态…".into();
+        state.status_kind = StatusKind::Info;
+    }
 
     const CLOUD_STATE_FILE: &str = "cloud-state.json";
     const CLOUD_CONFIG_FILE: &str = "packs/cloud-config.json";
@@ -678,7 +807,11 @@ mod host {
         credential: String,
         #[serde(default)]
         local: crate::cloud::LocalState,
-        #[serde(default, rename = "deviceRotationAccount", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "deviceRotationAccount",
+            skip_serializing_if = "Option::is_none"
+        )]
         device_rotation_account: Option<String>,
         #[serde(default, rename = "accountMigrationPending")]
         account_migration_pending: bool,
@@ -693,16 +826,19 @@ mod host {
 
     fn discard_cloud_write(state: &mut State) {
         let cancel_write = state.save_put_session.is_some() || state.cloud_put_run.is_some();
-        let cancel_request = state.request.get().is_some_and(|request| {
-            cancel_write && request.kind == RequestKind::SavePut
-        });
+        let cancel_request = state
+            .request
+            .get()
+            .is_some_and(|request| cancel_write && request.kind == RequestKind::SavePut);
         if cancel_request {
             state.request = Slot::idle();
         }
         if cancel_write {
             state.saves_busy = false;
         }
-        state.band_queue.retain(|operation| !matches!(operation, cloud::BandOperation::Put { .. }));
+        state
+            .band_queue
+            .retain(|operation| !matches!(operation, cloud::BandOperation::Put { .. }));
         state.cloud_pending = None;
         state.save_put_session = None;
         state.cloud_put_run = None;
@@ -712,7 +848,10 @@ mod host {
         let cancel_read = state.request.get().is_some_and(|request| {
             request.kind == RequestKind::SaveList
                 && (state.cloud_reread.is_some()
-                    || state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.accepts(&request.id)))
+                    || state
+                        .cloud_deferred_sync
+                        .as_ref()
+                        .is_some_and(|pending| pending.accepts(&request.id)))
         });
         if cancel_read {
             state.request = Slot::idle();
@@ -737,7 +876,8 @@ mod host {
     }
     fn save_cloud_state() -> Result<(), String> {
         crate::cloud::write_locked(state(), |state| {
-            let text = serde_json::to_string(&state.cloud_persisted).map_err(|error| error.to_string())?;
+            let text =
+                serde_json::to_string(&state.cloud_persisted).map_err(|error| error.to_string())?;
             replace_cloud_state(&text)
         })
     }
@@ -749,7 +889,10 @@ mod host {
         if state.cloud_running {
             return Err("账号操作仍在进行，请稍后确认迁移".into());
         }
-        if state.account_auth != "authorized" || !state.cloud_bound || state.cloud_persisted.credential.is_empty() {
+        if state.account_auth != "authorized"
+            || !state.cloud_bound
+            || state.cloud_persisted.credential.is_empty()
+        {
             return Err("请先完成 AstroBox 授权与 QQ 绑定".into());
         }
         let mut persisted = state.cloud_persisted.clone();
@@ -775,8 +918,7 @@ mod host {
             |local| {
                 let mut persisted = state.cloud_persisted.clone();
                 persisted.local = local.clone();
-                let text =
-                    serde_json::to_string(&persisted).map_err(|error| error.to_string())?;
+                let text = serde_json::to_string(&persisted).map_err(|error| error.to_string())?;
                 replace_cloud_state(&text)
             },
         )?;
@@ -849,12 +991,19 @@ mod host {
             && !state.saves_busy
     }
     fn schedule_deferred_cloud_sync() {
-        arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string());
+        arm_timer(
+            FOLLOWUP_DELAY_MS,
+            json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string(),
+        );
     }
     fn deferred_read_failed(session: u64, account: &str, id: Option<&str>) {
         let retry = update(|state| {
-            let Some(pending) = state.cloud_deferred_sync.as_mut() else { return false; };
-            if pending.session != session || pending.account != account || !pending.fail(id) { return false; }
+            let Some(pending) = state.cloud_deferred_sync.as_mut() else {
+                return false;
+            };
+            if pending.session != session || pending.account != account || !pending.fail(id) {
+                return false;
+            }
             state.cloud_detail = if pending.exhausted() {
                 "自动同步读取失败，请点同步重试".into()
             } else {
@@ -862,20 +1011,37 @@ mod host {
             };
             !pending.exhausted()
         });
-        if retry { schedule_deferred_cloud_sync(); }
+        if retry {
+            schedule_deferred_cloud_sync();
+        }
         render();
     }
     async fn request_band_operation(operation: cloud::BandOperation) {
         let session = match operation {
-            cloud::BandOperation::List { session } | cloud::BandOperation::DeferredList { session, .. } => session,
+            cloud::BandOperation::List { session }
+            | cloud::BandOperation::DeferredList { session, .. } => session,
             cloud::BandOperation::Put { ref run, .. } => run.session,
         };
         update(|state| {
             if state.session == session
-                && !state.band_queue.iter().any(|queued| match (queued, &operation) {
-                    (cloud::BandOperation::DeferredList { session: a, account: b, ticket: c }, cloud::BandOperation::DeferredList { session: x, account: y, ticket: z }) => a == x && b == y && c == z,
-                    _ => std::mem::discriminant(queued) == std::mem::discriminant(&operation),
-                })
+                && !state
+                    .band_queue
+                    .iter()
+                    .any(|queued| match (queued, &operation) {
+                        (
+                            cloud::BandOperation::DeferredList {
+                                session: a,
+                                account: b,
+                                ticket: c,
+                            },
+                            cloud::BandOperation::DeferredList {
+                                session: x,
+                                account: y,
+                                ticket: z,
+                            },
+                        ) => a == x && b == y && c == z,
+                        _ => std::mem::discriminant(queued) == std::mem::discriminant(&operation),
+                    })
             {
                 state.band_queue.push_back(operation);
             }
@@ -891,9 +1057,18 @@ mod host {
             let account = state.cloud_persisted.account_id.clone();
             let pending = state.cloud_deferred_sync.clone();
             crate::cloud::pop_valid_operation(&mut state.band_queue, |operation| match operation {
-                cloud::BandOperation::DeferredList { session: owner, account: owner_account, ticket } => {
-                    *owner == session && *owner_account == account && pending.as_ref().is_some_and(|p| p.queued_for(*owner, owner_account, *ticket))
-                        && state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                cloud::BandOperation::DeferredList {
+                    session: owner,
+                    account: owner_account,
+                    ticket,
+                } => {
+                    *owner == session
+                        && *owner_account == account
+                        && pending
+                            .as_ref()
+                            .is_some_and(|p| p.queued_for(*owner, owner_account, *ticket))
+                        && state.cloud_bound
+                        && !state.cloud_persisted.credential.is_empty()
                         && state.cloud_persisted.device_rotation_account.is_none()
                         && state.cloud_redeemed.is_none()
                 }
@@ -906,28 +1081,50 @@ mod host {
                 update(|state| state.save_list_session = Some(session));
                 request_save_list().await;
             }
-            cloud::BandOperation::DeferredList { session, account, ticket } => {
-                let valid = update(|state| state.session == session && state.cloud_persisted.account_id == account
-                    && state.cloud_bound && !state.cloud_persisted.credential.is_empty()
-                    && state.cloud_persisted.device_rotation_account.is_none() && state.cloud_redeemed.is_none()
-                    && state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.queued_for(session, &account, ticket)));
+            cloud::BandOperation::DeferredList {
+                session,
+                account,
+                ticket,
+            } => {
+                let valid = update(|state| {
+                    state.session == session
+                        && state.cloud_persisted.account_id == account
+                        && state.cloud_bound
+                        && !state.cloud_persisted.credential.is_empty()
+                        && state.cloud_persisted.device_rotation_account.is_none()
+                        && state.cloud_redeemed.is_none()
+                        && state
+                            .cloud_deferred_sync
+                            .as_ref()
+                            .is_some_and(|pending| pending.queued_for(session, &account, ticket))
+                });
                 if valid {
                     update(|state| state.save_list_session = Some(session));
                     request_deferred_save_list(session, account, ticket).await;
                 } else {
-                    arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "band-pump", "session": session }).to_string());
+                    arm_timer(
+                        FOLLOWUP_DELAY_MS,
+                        json!({ "type": "stella.timer", "kind": "band-pump", "session": session })
+                            .to_string(),
+                    );
                 }
             }
             cloud::BandOperation::Put { run, band } => {
-                if cloud::verify_band_write(&run).await.is_err() { return; }
+                if cloud::verify_band_write(&run).await.is_err() {
+                    return;
+                }
                 let run_copy = run.clone();
                 let accepted = update(|state| {
-                    if !cloud::band_write_live(state, &run) { return false; }
+                    if !cloud::band_write_live(state, &run) {
+                        return false;
+                    }
                     state.save_put_session = Some(run.session);
                     state.cloud_put_run = Some(run);
                     true
                 });
-                if accepted { request_cloud_save_put(run_copy, band.slots, band.auto_save).await; }
+                if accepted {
+                    request_cloud_save_put(run_copy, band.slots, band.auto_save).await;
+                }
             }
         }
     }
@@ -935,12 +1132,14 @@ mod host {
         let mut chunks = Vec::new();
         for file in files {
             let total = file.bytes.len().div_ceil(chunk_bytes).max(1);
+            let path: Arc<str> = Arc::from(file.path.as_str());
             for (index, chunk) in file.bytes.chunks(chunk_bytes).enumerate() {
                 chunks.push(TransferChunk {
-                    path: file.path.clone(),
+                    path: Arc::clone(&path),
                     append: index > 0,
                     end: index + 1 == total,
-                    data: STANDARD.encode(chunk),
+                    source: Arc::clone(&file.bytes),
+                    offset: index * chunk_bytes,
                     bytes: chunk.len(),
                 });
             }
@@ -974,6 +1173,7 @@ mod host {
             stable_acks: 0,
             stall_count: 0,
             session_losses: 0,
+            restart_delay_ms: 0,
             gap_streak: 0,
             last_ack_ms: 0,
             last_send_ms: 0,
@@ -1095,8 +1295,27 @@ mod host {
             .cloned()
     }
     async fn start_embedded_transfer(number: usize) {
-        if update(|state| state.band_game_legacy) {
-            set_status(StatusKind::Bad, "手环端游戏版本不兼容，请更新后再同步");
+        let blocked = update(|state| {
+            if state.band_game_legacy {
+                Some("手环端游戏版本不兼容，请更新后再同步")
+            } else if state.verify_pack.is_some() {
+                Some("正在核对手环安装状态，请等核对结束再推送")
+            } else if state.transfer.as_ref().is_some_and(|transfer| {
+                transfer_live(
+                    transfer.started,
+                    transfer.ready,
+                    transfer.ready_deadline_ms,
+                    transfer.last_progress_ms,
+                    now_ms(),
+                )
+            }) {
+                Some("已有资源包正在推送")
+            } else {
+                None
+            }
+        });
+        if let Some(message) = blocked {
+            set_status(StatusKind::Warn, message);
             render();
             return;
         }
@@ -1116,19 +1335,20 @@ mod host {
                 return;
             }
         };
-        let data = match fs::read(&path) {
-            Ok(data) => data,
+        let archive = match fs::File::open(&path) {
+            Ok(archive) => archive,
             Err(error) => {
                 set_status(StatusKind::Bad, format!("读取补全资源包失败：{error}"));
                 render();
                 return;
             }
         };
-        if data.len() > MAX_PACK_BYTES {
-            set_error(
-                ErrorCode::BadPack,
-                format!("{} 体积异常（{}）", pack.title, human_bytes(data.len())),
-            );
+        if archive
+            .metadata()
+            .map(|metadata| metadata.len() > MAX_PACK_BYTES as u64)
+            .unwrap_or(true)
+        {
+            set_error(ErrorCode::BadPack, format!("{} 体积异常", pack.title));
             set_status(
                 StatusKind::Bad,
                 format!("{} 体积异常，请重新安装插件", pack.title),
@@ -1136,7 +1356,7 @@ mod host {
             render();
             return;
         }
-        let (mut meta, files) = match parse_pack(&data) {
+        let (mut meta, files) = match parse_pack(archive) {
             Ok(value) => value,
             Err(message) => {
                 set_error(ErrorCode::BadPack, format!("{}：{message}", pack.title));
@@ -1277,9 +1497,8 @@ mod host {
         }
         result
     }
-    fn parse_pack(data: &[u8]) -> Result<(PackMeta, Vec<PackFile>), String> {
-        let mut archive =
-            ZipArchive::new(Cursor::new(data)).map_err(|_| "资源包无法读取".to_string())?;
+    fn parse_pack(reader: impl Read + Seek) -> Result<(PackMeta, Vec<PackFile>), String> {
+        let mut archive = ZipArchive::new(reader).map_err(|_| "资源包无法读取".to_string())?;
         let mut meta = PackMeta {
             name: String::new(),
             pack_id: String::new(),
@@ -1291,7 +1510,7 @@ mod host {
         let mut files = Vec::new();
         let mut has_manifest = false;
         for index in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(index)
                 .map_err(|_| "资源包条目错误".to_string())?;
             if entry.is_dir() {
@@ -1302,10 +1521,18 @@ mod host {
             {
                 return Err("资源包路径无效".into());
             }
-            let mut bytes = Vec::new();
+            let remaining = MAX_PACK_BYTES.saturating_sub(meta.total_bytes);
+            if entry.size() > remaining as u64 {
+                return Err("资源包解压后过大".into());
+            }
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
             entry
+                .take(remaining as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| "资源包读取失败".to_string())?;
+            if bytes.len() > remaining {
+                return Err("资源包解压后过大".into());
+            }
             if path == "pack.txt" {
                 let manifest: Value =
                     serde_json::from_slice(&bytes).map_err(|_| "资源包清单无效".to_string())?;
@@ -1327,7 +1554,10 @@ mod host {
             }
             meta.total_bytes += bytes.len();
             meta.file_count += 1;
-            files.push(PackFile { path, bytes });
+            files.push(PackFile {
+                path,
+                bytes: Arc::new(bytes),
+            });
         }
         if crate::pack_manifest_invalid(
             has_manifest,
@@ -1462,6 +1692,7 @@ mod host {
             library_error: current.library_error.clone(),
             installed,
             transfer,
+            verifying_install: current.verify_pack.is_some(),
             resume,
             resume_checking,
             cache_bytes: current.cache_bytes,
@@ -1551,6 +1782,11 @@ mod host {
         render::paint(&element_id, &cafestella_ui::build(&snapshot()));
     }
     async fn launch_app() {
+        if update(|state| state.verify_pack.is_some()) {
+            set_status(StatusKind::Warn, "正在核对手环安装状态，请稍候");
+            render();
+            return;
+        }
         let addr = state()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1561,6 +1797,9 @@ mod host {
             render();
             return;
         }
+        let Some(_attempt) = connection_attempt() else {
+            return;
+        };
         update(|state| {
             state.alive = false;
             state.probe_attempt = 0;
@@ -1629,56 +1868,44 @@ mod host {
     fn chunk_payload(transfer: &Transfer, index: usize) -> String {
         let chunk = &transfer.chunks[index];
         json!({ "type": "stella.files.chunk", "requestId": transfer.request_id, "index": index,
-        "path": chunk.path, "append": chunk.append, "end": chunk.end, "data": chunk.data })
+        "path": chunk.path.as_ref(), "append": chunk.append, "end": chunk.end,
+        "data": STANDARD.encode(&chunk.source[chunk.offset..chunk.offset + chunk.bytes]) })
         .to_string()
     }
-    fn next_packets() -> Vec<(String, String, usize)> {
+    fn next_packet() -> Option<(String, String, usize)> {
         let mut guard = state().lock().unwrap_or_else(|error| error.into_inner());
         if guard.device_addr.is_empty() {
-            return Vec::new();
+            return None;
         }
         let addr = guard.device_addr.clone();
-        let Some(transfer) = guard.transfer.as_mut() else {
-            return Vec::new();
-        };
-        if !transfer.ready
+        let transfer = guard.transfer.as_mut()?;
+        if !transfer.started
+            || !transfer.ready
             || transfer.next_index >= transfer.chunks.len()
             || transfer.paused_until_ms > now_ms()
+            || !transfer.in_flight.is_empty()
         {
-            return Vec::new();
+            return None;
         }
-        let mut packets = Vec::new();
-        let mut bytes = transfer.in_flight_bytes;
         let params = transfer.mode.params();
         let limit = wire_limit(params, transfer.chunk_bytes);
-        while transfer.in_flight.len() < transfer.window_size
-            && transfer.next_index < transfer.chunks.len()
-        {
-            let index = transfer.next_index;
-            let size = transfer.chunks[index].bytes;
-            if !transfer.in_flight.is_empty() && bytes + size > params.inflight_bytes {
-                break;
-            }
-            let payload = chunk_payload(transfer, index);
-            if payload.len() > limit {
-                tracing::warn!(
-                    index,
-                    bytes = payload.len(),
-                    limit,
-                    "chunk payload over the wire limit"
-                );
-                break;
-            }
-            bytes += size;
-            transfer.next_index += 1;
-            transfer.in_flight.push((index, now_ms()));
-            packets.push((addr.clone(), payload, index));
+        let index = transfer.next_index;
+        let payload = chunk_payload(transfer, index);
+        if payload.len() > limit {
+            tracing::warn!(
+                index,
+                bytes = payload.len(),
+                limit,
+                "chunk payload over the wire limit"
+            );
+            return None;
         }
-        if !packets.is_empty() {
-            transfer.in_flight_bytes = bytes;
-            transfer.last_send_ms = now_ms();
-        }
-        packets
+        let sent_at = now_ms();
+        transfer.next_index += 1;
+        transfer.in_flight.push((index, sent_at));
+        transfer.in_flight_bytes = transfer.chunks[index].bytes;
+        transfer.last_send_ms = sent_at;
+        Some((addr, payload, index))
     }
     fn clear_request(id: &str) {
         update(|state| {
@@ -1717,13 +1944,23 @@ mod host {
     async fn dispatch_request(kind: RequestKind, payload: String, id: String, probe: bool) {
         dispatch_request_owned(kind, payload, id, probe, None).await;
     }
-    async fn dispatch_request_owned(kind: RequestKind, payload: String, id: String, probe: bool, deferred: Option<(u64, String, u64)>) {
+    async fn dispatch_request_owned(
+        kind: RequestKind,
+        payload: String,
+        id: String,
+        probe: bool,
+        deferred: Option<(u64, String, u64)>,
+    ) {
         if kind == RequestKind::SavePut {
             let cloud_write = update(|state| state.save_put_session.is_some());
             let run = update(|state| state.cloud_put_run.clone());
             if cloud_write {
-                let Some(run) = run else { return; };
-                if cloud::verify_band_write(&run).await.is_err() { return; }
+                let Some(run) = run else {
+                    return;
+                };
+                if cloud::verify_band_write(&run).await.is_err() {
+                    return;
+                }
             }
         }
         let (addr, session, busy) = {
@@ -1742,22 +1979,44 @@ mod host {
                 match kind {
                     RequestKind::SaveList if state.save_list_session == Some(session) => {
                         let operation = match &deferred {
-                            Some((session, account, ticket)) => cloud::BandOperation::DeferredList { session: *session, account: account.clone(), ticket: *ticket },
+                            Some((session, account, ticket)) => {
+                                cloud::BandOperation::DeferredList {
+                                    session: *session,
+                                    account: account.clone(),
+                                    ticket: *ticket,
+                                }
+                            }
                             None => cloud::BandOperation::List { session },
                         };
                         if !state
                             .band_queue
                             .iter()
                             .any(|queued| match (queued, &operation) {
-                                (cloud::BandOperation::DeferredList { session: a, account: b, ticket: c }, cloud::BandOperation::DeferredList { session: x, account: y, ticket: z }) => a == x && b == y && c == z,
-                                _ => std::mem::discriminant(queued) == std::mem::discriminant(&operation),
+                                (
+                                    cloud::BandOperation::DeferredList {
+                                        session: a,
+                                        account: b,
+                                        ticket: c,
+                                    },
+                                    cloud::BandOperation::DeferredList {
+                                        session: x,
+                                        account: y,
+                                        ticket: z,
+                                    },
+                                ) => a == x && b == y && c == z,
+                                _ => {
+                                    std::mem::discriminant(queued)
+                                        == std::mem::discriminant(&operation)
+                                }
                             })
                         {
                             state.band_queue.push_back(operation);
                         }
                     }
                     RequestKind::SavePut if state.save_put_session == Some(session) => {
-                        if let Some((band, run)) = state.cloud_pending.as_ref()
+                        if let Some((band, run)) = state
+                            .cloud_pending
+                            .as_ref()
                             .zip(state.cloud_put_run.as_ref())
                             .map(|(pending, run)| (pending.band.clone(), run.clone()))
                         {
@@ -1783,8 +2042,16 @@ mod host {
         }
         if addr.is_empty() {
             if let Some((owner_session, account, ticket)) = &deferred {
-                let matches = update(|state| state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == *owner_session && pending.account == *account && pending.ticket() == *ticket));
-                if matches { deferred_read_failed(*owner_session, account, None); }
+                let matches = update(|state| {
+                    state.cloud_deferred_sync.as_ref().is_some_and(|pending| {
+                        pending.session == *owner_session
+                            && pending.account == *account
+                            && pending.ticket() == *ticket
+                    })
+                });
+                if matches {
+                    deferred_read_failed(*owner_session, account, None);
+                }
             }
             update(|state| {
                 if state.verify_request.as_deref() == Some(id.as_str()) {
@@ -1801,10 +2068,16 @@ mod host {
         }
         if let Some((owner_session, account, ticket)) = &deferred {
             let accepted = update(|state| {
-                if state.session != *owner_session || state.cloud_persisted.account_id != *account { return false; }
-                state.cloud_deferred_sync.as_mut().is_some_and(|pending| pending.sent_for(Some((*owner_session, account, *ticket)), &id))
+                if state.session != *owner_session || state.cloud_persisted.account_id != *account {
+                    return false;
+                }
+                state.cloud_deferred_sync.as_mut().is_some_and(|pending| {
+                    pending.sent_for(Some((*owner_session, account, *ticket)), &id)
+                })
             });
-            if !accepted { return; }
+            if !accepted {
+                return;
+            }
         }
         update(|state| {
             state.request.arm(PendingRequest {
@@ -1822,7 +2095,11 @@ mod host {
         let mut send_guard = Some(crate::cloud::RedeemGuard::new(move || {
             if kind == RequestKind::SaveList {
                 update(|state| {
-                    if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == account && pending.accepts(&send_guard_id)) {
+                    if state.cloud_deferred_sync.as_ref().is_some_and(|pending| {
+                        pending.session == session
+                            && pending.account == account
+                            && pending.accepts(&send_guard_id)
+                    }) {
                         state.request.clear_if_matches(&send_guard_id);
                         state.saves_busy = false;
                     }
@@ -1857,10 +2134,7 @@ mod host {
                 }
             });
             if retry_verify {
-                arm_timer(
-                    1000,
-                    json!({ "type": "stella.timer", "kind": "verify-complete" }).to_string(),
-                );
+                arm_install_check(1000, "verify-complete");
             } else if drop_verify {
                 set_status(
                     StatusKind::Bad,
@@ -1877,7 +2151,9 @@ mod host {
             render();
             return;
         }
-        if let Some(mut guard) = send_guard { guard.disarm(); }
+        if let Some(mut guard) = send_guard {
+            guard.disarm();
+        }
         arm_timer(
             kind.timeout_ms(),
             json!({ "type": "stella.timer", "kind": "request", "requestId": id }).to_string(),
@@ -1885,7 +2161,8 @@ mod host {
     }
     fn fail_request(kind: RequestKind, request_id: &str) {
         if kind == RequestKind::SaveList {
-            let (session, account) = update(|state| (state.session, state.cloud_persisted.account_id.clone()));
+            let (session, account) =
+                update(|state| (state.session, state.cloud_persisted.account_id.clone()));
             deferred_read_failed(session, &account, Some(request_id));
         }
         let failure = update(|state| {
@@ -1897,7 +2174,9 @@ mod host {
             if state.save_list_session.take() == Some(session) && kind == RequestKind::SaveList {
                 if state.cloud_pending.is_some() {
                     failure = Some("无法核对手环写回结果");
-                } else if state.cloud_deferred_sync.is_none() && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
+                } else if state.cloud_deferred_sync.is_none()
+                    && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate)
+                {
                     state.cloud_phase = cloud::CloudPhase::Failed;
                     state.cloud_detail = "读取手环存档超时，请重试".into();
                     state.cloud_running = false;
@@ -1919,7 +2198,9 @@ mod host {
             RequestKind::Pending => {
                 "手环没有响应（未完成传输状态未知），请确认游戏已打开后重新连接"
             }
-            RequestKind::PackList => "手环没有响应（已安装资源包列表读取失败），请确认游戏已打开后重新连接",
+            RequestKind::PackList => {
+                "手环没有响应（已安装资源包列表读取失败），请确认游戏已打开后重新连接"
+            }
             RequestKind::Delete => "手环没有响应，资源包未删除，请稍后重试",
             RequestKind::ClearCache => "手环没有响应，未完成缓存未清理，请稍后重试",
             RequestKind::Ping => "手环没有响应（心跳超时）",
@@ -1966,10 +2247,7 @@ mod host {
                 if retry {
                     set_status(StatusKind::Warn, "核对安装状态失败，正在重试…");
                     render();
-                    arm_timer(
-                        500,
-                        json!({ "type": "stella.timer", "kind": "verify-complete" }).to_string(),
-                    );
+                    arm_install_check(500, "verify-complete");
                     return;
                 }
                 update(|state| {
@@ -2020,17 +2298,25 @@ mod host {
             }
             TimeoutAction::Retry => {
                 let current = state().lock().unwrap_or_else(|error| error.into_inner());
-                current
-                    .request
-                    .get()
-                    .map(|request| (request.kind, request.payload.clone(), request.addr.clone(), current.cloud_put_run.clone(), current.save_put_session.is_some()))
+                current.request.get().map(|request| {
+                    (
+                        request.kind,
+                        request.payload.clone(),
+                        request.addr.clone(),
+                        current.cloud_put_run.clone(),
+                        current.save_put_session.is_some(),
+                    )
+                })
             }
         };
         let Some((kind, payload, addr, cloud_run, cloud_write)) = retry else {
             return;
         };
         if kind == RequestKind::SavePut && cloud_write {
-            let Some(run) = cloud_run else { clear_request(request_id); return; };
+            let Some(run) = cloud_run else {
+                clear_request(request_id);
+                return;
+            };
             if cloud::verify_band_write(&run).await.is_err() {
                 clear_request(request_id);
                 return;
@@ -2062,31 +2348,8 @@ mod host {
                 return;
             };
             loop {
-                let packets = next_packets();
-                if let Some((addr, payload, index)) = packets.first().cloned() {
-                    let request_id = payload_request_id(&payload);
-                    let alive = update(|state| {
-                        state.transfer.as_ref().is_some_and(|transfer| {
-                            transfer.started && transfer.request_id == request_id
-                        })
-                    });
-                    if alive {
-                        send_packet(addr, payload, index, false).await;
-                        for group in packets[1..].chunks(2) {
-                            let alive = update(|state| {
-                                state.transfer.as_ref().is_some_and(|transfer| {
-                                    transfer.started && transfer.request_id == request_id
-                                })
-                            });
-                            if !alive {
-                                break;
-                            }
-                            let sends = group.iter().cloned().map(|(addr, payload, index)| async move {
-                                send_packet(addr, payload, index, false).await;
-                            });
-                            join_all(sends).await;
-                        }
-                    }
+                if let Some((addr, payload, index)) = next_packet() {
+                    send_packet(addr, payload, index, false).await;
                 }
                 arm_transfer_tick();
                 if !crate::take_pending_pack_send() {
@@ -2098,17 +2361,6 @@ mod host {
                 return;
             }
         }
-    }
-    fn payload_request_id(payload: &str) -> String {
-        serde_json::from_str::<Value>(payload)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_default()
     }
     fn arm_transfer_tick() {
         let (request_id, tick_ms) = {
@@ -2159,7 +2411,7 @@ mod host {
             if !transfer.in_flight.is_empty() && quiet > timeout {
                 transfer.stall_count += 1;
                 transfer.retry_count += 1;
-                transfer.window_size = (transfer.window_size / 2).max(2);
+                transfer.window_size = (transfer.window_size / 2).max(1);
                 transfer.next_index = transfer.acked_index;
                 transfer.in_flight.clear();
                 transfer.in_flight_bytes = 0;
@@ -2181,32 +2433,10 @@ mod host {
             }
         });
         if completed_early {
-            let verify = update(|state| {
-                let verify = state.pack_meta.as_ref().map(|meta| meta.pack_id.clone());
-                state.transfer = None;
-                state.transfer_tick_armed = false;
-                state.pack_meta = None;
-                state.pack_files = Vec::new();
-                state.resume = None;
-                state.verify_pack = verify.clone();
-                state.verify_request = None;
-                state.verify_attempts = 0;
-                state.status = "数据已传完，正在核对手环安装状态…".into();
-                state.status_kind = StatusKind::Info;
-                verify
-            });
+            update(|state| finish_transfer(state, false));
+            save_persisted();
             render();
-            if verify.is_some() {
-                arm_timer(
-                    300,
-                    json!({ "type": "stella.timer", "kind": "verify-complete" }).to_string(),
-                );
-            } else {
-                arm_timer(
-                    300,
-                    json!({ "type": "stella.timer", "kind": "next-queued" }).to_string(),
-                );
-            }
+            arm_install_check(300, "verify-complete");
             return;
         }
         if give_up {
@@ -2318,7 +2548,21 @@ mod host {
         if value.get("type").and_then(Value::as_str) != Some("stella.timer") {
             return;
         }
-        match value.get("kind").and_then(Value::as_str) {
+        let kind = value.get("kind").and_then(Value::as_str);
+        if matches!(
+            kind,
+            Some("verify-complete" | "verify-tick" | "verify-register")
+        ) && !update(|state| {
+            state.verify_pack.as_ref().is_some_and(|check| {
+                check.device_addr == state.device_addr
+                    && value.get("session").and_then(Value::as_u64) == Some(state.session)
+                    && value.get("transferId").and_then(Value::as_str)
+                        == Some(check.transfer_id.as_str())
+            })
+        }) {
+            return;
+        }
+        match kind {
             Some("request") => {
                 if let Some(id) = value.get("requestId").and_then(Value::as_str) {
                     handle_request_timeout(id).await;
@@ -2347,23 +2591,32 @@ mod host {
                             .unwrap_or(false)
                     });
                     if still_mine {
-                        arm_timer(
-                            1000,
-                            json!({ "type": "stella.timer", "kind": "verify-tick" }).to_string(),
-                        );
+                        arm_install_check(1000, "verify-tick");
                     } else {
                         update(|state| state.verify_request = None);
-                        arm_timer(
-                            500,
-                            json!({ "type": "stella.timer", "kind": "verify-complete" })
-                                .to_string(),
-                        );
+                        arm_install_check(500, "verify-complete");
                     }
                 } else {
-                    arm_timer(
-                        200,
-                        json!({ "type": "stella.timer", "kind": "verify-complete" }).to_string(),
-                    );
+                    arm_install_check(200, "verify-complete");
+                }
+            }
+            Some("verify-register") => connect_device().await,
+            Some("restart-transfer") => {
+                let matches = update(|state| {
+                    state.transfer.as_ref().is_some_and(|transfer| {
+                        busy_restart_timer_matches(
+                            value.get("session").and_then(Value::as_u64),
+                            state.session,
+                            value.get("requestId").and_then(Value::as_str).unwrap_or(""),
+                            &transfer.request_id,
+                            transfer.started,
+                            state.connect_in_progress,
+                            transfer.restart_delay_ms,
+                        )
+                    })
+                });
+                if matches {
+                    start_transfer().await;
                 }
             }
             Some("verify-complete") => {
@@ -2373,29 +2626,25 @@ mod host {
                     return;
                 }
                 if in_flight {
-                    arm_timer(
-                        500,
-                        json!({ "type": "stella.timer", "kind": "verify-tick" }).to_string(),
-                    );
+                    arm_install_check(500, "verify-tick");
                     return;
                 }
                 if update(|state| state.request.busy()) {
-                    arm_timer(
-                        FOLLOWUP_DELAY_MS,
-                        json!({ "type": "stella.timer", "kind": "verify-complete" }).to_string(),
-                    );
+                    arm_install_check(FOLLOWUP_DELAY_MS, "verify-complete");
                     return;
                 }
                 let id = format!("packs-verify-{}", now_ms());
                 update(|state| state.verify_request = Some(id.clone()));
-                arm_timer(
-                    1000,
-                    json!({ "type": "stella.timer", "kind": "verify-tick" }).to_string(),
-                );
+                arm_install_check(1000, "verify-tick");
                 let payload = json!({ "type": "stella.pack.list", "requestId": id }).to_string();
                 dispatch_request(RequestKind::PackList, payload, id, false).await;
             }
             Some("next-queued") => {
+                if value.get("session").and_then(Value::as_u64)
+                    != Some(update(|state| state.session))
+                {
+                    return;
+                }
                 let busy = update(|state| {
                     state.verify_pack.is_some()
                         || state
@@ -2433,7 +2682,6 @@ mod host {
                     request_pack_list(false).await;
                 }
             }
-            Some("post-complete") => request_pack_list(false).await,
             Some("resume") => tick_transfer().await,
             Some("transfer-tick") => {
                 let request_id = value.get("requestId").and_then(Value::as_str).unwrap_or("");
@@ -2470,22 +2718,38 @@ mod host {
             Some("cloud-deferred") => {
                 let session = update(|state| {
                     let pending = state.cloud_deferred_sync.as_ref()?;
-                    if pending.session != state.session || pending.account != state.cloud_persisted.account_id {
+                    if pending.session != state.session
+                        || pending.account != state.cloud_persisted.account_id
+                    {
                         state.cloud_deferred_sync = None;
                         return None;
                     }
-                    if !pending.ready(state.session, &state.cloud_persisted.account_id, state.connected,
-                        state.cloud_bound && !state.cloud_persisted.credential.is_empty()
+                    if !pending.ready(
+                        state.session,
+                        &state.cloud_persisted.account_id,
+                        state.connected,
+                        state.cloud_bound
+                            && !state.cloud_persisted.credential.is_empty()
                             && state.cloud_persisted.device_rotation_account.is_none()
                             && state.cloud_redeemed.is_none(),
-                        state.save_revision_supported, state.cloud_redeem_gate.busy()) || state.cloud_running {
+                        state.save_revision_supported,
+                        state.cloud_redeem_gate.busy(),
+                    ) || state.cloud_running
+                    {
                         return None;
                     }
                     let session = pending.session;
                     let account = pending.account.clone();
                     state.cloud_deferred_ticket = state.cloud_deferred_ticket.wrapping_add(1);
                     let ticket = state.cloud_deferred_ticket;
-                    if !state.cloud_deferred_sync.as_mut().unwrap().queue_with_ticket(ticket) { return None; }
+                    if !state
+                        .cloud_deferred_sync
+                        .as_mut()
+                        .unwrap()
+                        .queue_with_ticket(ticket)
+                    {
+                        return None;
+                    }
                     Some((session, account, ticket))
                 });
                 if let Some((session, account, ticket)) = session {
@@ -2494,11 +2758,24 @@ mod host {
                         update(|state| {
                             state.band_queue.retain(|operation| !matches!(operation, cloud::BandOperation::DeferredList { session: s, account: a, ticket: t } if *s == session && *a == guard_account && *t == ticket));
                         });
-                        let matches = update(|state| state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == guard_account && pending.ticket() == ticket));
-                        if matches { deferred_read_failed(session, &guard_account, None); }
+                        let matches = update(|state| {
+                            state.cloud_deferred_sync.as_ref().is_some_and(|pending| {
+                                pending.session == session
+                                    && pending.account == guard_account
+                                    && pending.ticket() == ticket
+                            })
+                        });
+                        if matches {
+                            deferred_read_failed(session, &guard_account, None);
+                        }
                         arm_timer(FOLLOWUP_DELAY_MS, json!({ "type": "stella.timer", "kind": "band-pump", "session": session }).to_string());
                     });
-                    request_band_operation(cloud::BandOperation::DeferredList { session, account, ticket }).await;
+                    request_band_operation(cloud::BandOperation::DeferredList {
+                        session,
+                        account,
+                        ticket,
+                    })
+                    .await;
                     guard.disarm();
                 }
             }
@@ -2513,8 +2790,28 @@ mod host {
         }
     }
     async fn connect_device() {
+        let Some(_attempt) = connection_attempt() else {
+            return;
+        };
         let devices = psys_host::device::get_connected_device_list().await;
-        let Some(device) = devices.first() else {
+        let owner_addr = update(|state| {
+            state
+                .verify_pack
+                .as_ref()
+                .map(|check| check.device_addr.clone())
+                .or_else(|| {
+                    state
+                        .transfer
+                        .as_ref()
+                        .filter(|transfer| transfer.restart_delay_ms > 0)
+                        .map(|_| state.device_addr.clone())
+                })
+        });
+        let target = match &owner_addr {
+            Some(addr) => devices.iter().find(|device| &device.addr == addr),
+            None => devices.first(),
+        };
+        let Some(device) = target else {
             let known: Vec<String> = psys_host::device::get_device_list()
                 .await
                 .into_iter()
@@ -2522,7 +2819,8 @@ mod host {
                 .map(|item| item.name)
                 .collect();
             let detail = if known.is_empty() {
-                "（设备接口没有返回记录；若 AstroBox 显示已连接，请检查本插件的“设备”权限）".to_string()
+                "（设备接口没有返回记录；若 AstroBox 显示已连接，请检查本插件的“设备”权限）"
+                    .to_string()
             } else {
                 format!("（记录里有 {}，但当前都不在线）", known.join("、"))
             };
@@ -2531,18 +2829,57 @@ mod host {
                 format!("未找到在线的手环{detail}，请在 AstroBox 连接设备后重试"),
             );
             update(|state| state.connected = false);
+            let verifying = update(|state| state.verify_pack.is_some());
+            if verifying && !retry_verify_registration() {
+                set_status(
+                    StatusKind::Bad,
+                    "未找到在线手环，安装核对已停止；连接后刷新资源包列表确认结果",
+                );
+            }
+            if cancel_busy_recovery() {
+                set_status(
+                    StatusKind::Bad,
+                    "原手环不在线，自动续传已暂停；重连后可继续传输",
+                );
+            }
             render();
             return;
         };
         let addr = device.addr.clone();
         let name = device.name.clone();
-        update(|state| {
+        let connected_to_target = update(|state| {
+            if state.device_addr != addr {
+                if state.verify_pack.is_some()
+                    || state.transfer.as_ref().is_some_and(|transfer| {
+                        transfer_live(
+                            transfer.started,
+                            transfer.ready,
+                            transfer.ready_deadline_ms,
+                            transfer.last_progress_ms,
+                            now_ms(),
+                        ) || transfer.restart_delay_ms > 0
+                    })
+                {
+                    return false;
+                }
+                if !state.device_addr.is_empty() {
+                    state.sync_queue.clear();
+                    state.auto_resume = None;
+                    state.resume = None;
+                    state.installed.clear();
+                    state.transfer = None;
+                    state.pack_meta = None;
+                    state.pack_files.clear();
+                    state.transfer_tick_armed = false;
+                }
+            }
             state.device_addr = addr.clone();
             state.device_name = name;
             state.alive = false;
             state.probe_attempt = 0;
             state.send_failures = 0;
             state.session = state.session.wrapping_add(1);
+            state.verify_request = None;
             state.request = Slot::idle();
             state.band_queue.clear();
             state.save_list_session = None;
@@ -2572,11 +2909,18 @@ mod host {
             state.reconnect_pending = false;
             state.pending_checked = false;
             state.pending_answered = false;
-            if state
-                .transfer
-                .as_ref()
-                .is_some_and(|transfer| !transfer.ready)
-            {
+            if state.transfer.as_ref().is_some_and(|transfer| {
+                !transfer.ready
+                    && transfer.restart_delay_ms == 0
+                    && !(transfer.waiting_ready && transfer.session_losses > 0)
+                    && !transfer_live(
+                        transfer.started,
+                        transfer.ready,
+                        transfer.ready_deadline_ms,
+                        transfer.last_progress_ms,
+                        now_ms(),
+                    )
+            }) {
                 state.transfer = None;
                 state.transfer_tick_armed = false;
                 state.pack_meta = None;
@@ -2584,7 +2928,16 @@ mod host {
             }
             state.status = "正在连接手环…".into();
             state.status_kind = StatusKind::Info;
+            true
         });
+        if !connected_to_target {
+            set_status(
+                StatusKind::Warn,
+                "当前手环的传输或安装核对尚未结束，请重连原手环",
+            );
+            render();
+            return;
+        }
         render();
         if register_interconnect(&addr).await.is_err() {
             set_status(
@@ -2592,10 +2945,24 @@ mod host {
                 "已找到设备，但回包注册失败，请重试或重启 AstroBox",
             );
             update(|state| state.connected = false);
+            let verifying = update(|state| state.verify_pack.is_some());
+            if verifying && !retry_verify_registration() {
+                set_status(
+                    StatusKind::Bad,
+                    "回包注册连续失败，已停止安装核对；请刷新资源包列表确认结果",
+                );
+            }
+            if cancel_busy_recovery() {
+                set_status(
+                    StatusKind::Bad,
+                    "回包注册失败，自动续传已暂停；重连后可继续传输",
+                );
+            }
             render();
             return;
         }
         update(|state| state.connected = true);
+        arm_install_check(POST_COMPLETE_DELAY_MS, "verify-complete");
         set_stage(SessionStage::ChannelRegistered);
         let auto_launch = update(|state| state.auto_launch);
         let launch = if auto_launch {
@@ -2752,9 +3119,14 @@ mod host {
     async fn request_deferred_save_list(session: u64, account: String, ticket: u64) {
         with_shards(&SAVE_SHARDS, SaveShardSlot::reset);
         let id = format!("saves-{}-deferred-{ticket}", now_ms());
-        dispatch_request_owned(RequestKind::SaveList,
+        dispatch_request_owned(
+            RequestKind::SaveList,
             json!({ "type": "stella.saves.list", "requestId": id }).to_string(),
-            id, false, Some((session, account, ticket))).await;
+            id,
+            false,
+            Some((session, account, ticket)),
+        )
+        .await;
     }
     async fn request_stats() {
         with_shards(&STATS_SHARDS, SaveShardSlot::reset);
@@ -2767,8 +3139,14 @@ mod host {
         )
         .await;
     }
-    async fn request_cloud_save_put(run: cloud::CloudRun, saves: Vec<Value>, auto_save: Option<Value>) {
-        if cloud::verify_band_write(&run).await.is_err() { return; }
+    async fn request_cloud_save_put(
+        run: cloud::CloudRun,
+        saves: Vec<Value>,
+        auto_save: Option<Value>,
+    ) {
+        if cloud::verify_band_write(&run).await.is_err() {
+            return;
+        }
         request_save_put("replace", saves, auto_save).await;
     }
     async fn request_save_put(action: &str, saves: Vec<Value>, auto_save: Option<Value>) {
@@ -3190,6 +3568,7 @@ mod host {
                             None
                         } else {
                             transfer.request_id = format!("pack-{}", now_ms());
+                            transfer.restart_delay_ms = 0;
                             transfer.window_size = transfer
                                 .mode
                                 .params()
@@ -3290,7 +3669,7 @@ mod host {
             let layout: Vec<(String, bool)> = transfer
                 .chunks
                 .iter()
-                .map(|chunk| (chunk.path.clone(), !chunk.append))
+                .map(|chunk| (chunk.path.to_string(), !chunk.append))
                 .collect();
             resume_index_for_path(&layout, resume_path)
                 .unwrap_or_else(|| reported_from.min(transfer.chunks.len()))
@@ -3335,34 +3714,19 @@ mod host {
             .unwrap_or("")
             .to_string();
         if message.get("type").and_then(Value::as_str) == Some("stella.files.complete") {
-            let pack_id = message
-                .get("packId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let (verified, waiting) = update(|state| {
-                let matches = state
-                    .verify_pack
-                    .as_deref()
-                    .is_some_and(|pending| pending == pack_id);
-                let waiting = state.verify_request.clone();
-                if matches {
-                    state.verify_pack = None;
-                    state.verify_request = None;
-                    state.verify_attempts = 0;
+            let accepted = update(|state| {
+                let Some(check) = state.verify_pack.as_mut() else {
+                    return false;
+                };
+                if check.transfer_id != request_id || check.device_addr != state.device_addr {
+                    return false;
                 }
-                (matches, waiting)
+                check.complete_received = true;
+                true
             });
-            if verified {
-                if let Some(vid) = waiting.as_deref() {
-                    clear_request(vid);
-                }
-                set_status(StatusKind::Good, "本章导入完成（已收到手环完成回执）");
-                render();
-                arm_timer(
-                    300,
-                    json!({ "type": "stella.timer", "kind": "next-queued" }).to_string(),
-                );
+            if accepted {
+                save_persisted();
+                arm_install_check(POST_COMPLETE_DELAY_MS, "verify-complete");
                 return false;
             }
         }
@@ -3465,6 +3829,15 @@ mod host {
                 return false;
             }
             Some("stella.pack.list") => {
+                if !update(|state| {
+                    state.request.get().is_some_and(|request| {
+                        request.id == request_id
+                            && request.kind == RequestKind::PackList
+                            && request.session == state.session
+                    })
+                }) {
+                    return false;
+                }
                 clear_request(&request_id);
                 let installed: Vec<InstalledPack> = message
                     .get("packs")
@@ -3491,6 +3864,10 @@ mod host {
                                         as usize,
                                     files: pack.get("files").and_then(Value::as_u64).unwrap_or(0)
                                         as usize,
+                                    commit_request_id: pack
+                                        .get("commitRequestId")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
                                 })
                             })
                             .collect::<Vec<_>>()
@@ -3520,8 +3897,26 @@ mod host {
                 if !broken.is_empty() {
                     tracing::warn!(?broken, "band registry has unreadable entries");
                 }
-                let installed_ids: Vec<String> =
-                    installed.iter().map(|pack| pack.id.clone()).collect();
+                let (verify, own_verification) = update(|state| {
+                    let Some(check) = state
+                        .verify_pack
+                        .as_ref()
+                        .filter(|check| check.device_addr == state.device_addr)
+                    else {
+                        return (false, false);
+                    };
+                    let own = state.verify_request.as_deref() == Some(request_id.as_str());
+                    let verified = own
+                        && installed.iter().any(|pack| {
+                            pack.id == check.pack_id
+                                && pack_commit_verified(
+                                    pack.commit_request_id.as_deref(),
+                                    &check.transfer_id,
+                                    check.complete_received,
+                                )
+                        });
+                    (verified, own)
+                });
                 let ask_pending = {
                     let mut current = state().lock().unwrap_or_else(|error| error.into_inner());
                     let ask = !current.pending_checked;
@@ -3547,25 +3942,18 @@ mod host {
                     }
                     ask
                 };
-                let (verify, verify_request) =
-                    update(|state| (state.verify_pack.clone(), state.verify_request.clone()));
-                if let Some(id) = verify {
-                    if pack_verified(&installed_ids, &id) {
-                        if let Some(vid) = verify_request.as_deref()
-                            && vid != request_id
-                        {
-                            clear_request(vid);
-                        }
+                if own_verification {
+                    if verify {
                         update(|state| {
                             state.verify_pack = None;
                             state.verify_request = None;
                             state.verify_attempts = 0;
                         });
-                        set_status(StatusKind::Good, "本章导入完成（已核对手环登记）");
+                        set_status(StatusKind::Good, "本章导入完成（已核对本次安装记录）");
                         render();
                         arm_timer(
                             300,
-                            json!({ "type": "stella.timer", "kind": "next-queued" }).to_string(),
+                            json!({ "type": "stella.timer", "kind": "next-queued", "session": update(|state| state.session) }).to_string(),
                         );
                     } else {
                         let own = update(|state| {
@@ -3580,17 +3968,13 @@ mod host {
                             if attempts < 3 {
                                 set_status(StatusKind::Warn, "手环还没有登记这一章，正在重试核对…");
                                 render();
-                                arm_timer(
-                                    1500,
-                                    json!({ "type": "stella.timer", "kind": "verify-complete" })
-                                        .to_string(),
-                                );
+                                arm_install_check(1500, "verify-complete");
                             } else {
                                 update(|state| {
                                     state.verify_request = None;
                                     state.verify_pack = None;
                                 });
-                                set_status(StatusKind::Bad, "手环没有登记这一章，请重新同步");
+                                set_status(StatusKind::Bad, "手环没有登记本次安装，请重新同步");
                                 render();
                             }
                         }
@@ -3818,7 +4202,11 @@ mod host {
                 let guard_id = request_id.clone();
                 let mut reply_guard = crate::cloud::RedeemGuard::new(move || {
                     update(|state| {
-                        if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == account && pending.accepts(&guard_id)) {
+                        if state.cloud_deferred_sync.as_ref().is_some_and(|pending| {
+                            pending.session == session
+                                && pending.account == account
+                                && pending.accepts(&guard_id)
+                        }) {
                             state.request.clear_if_matches(&guard_id);
                             state.saves_busy = false;
                         }
@@ -3827,7 +4215,10 @@ mod host {
                 });
                 let shards = match push_save_shard(&message) {
                     Ok(Some(shards)) => shards,
-                    Ok(None) => { reply_guard.disarm(); return false; },
+                    Ok(None) => {
+                        reply_guard.disarm();
+                        return false;
+                    }
                     Err(reason) => {
                         tracing::warn!(request_id = %request_id, reason = %reason, "band save reply rejected");
                         let hint = format!("读取手环存档失败：{reason}");
@@ -3881,7 +4272,8 @@ mod host {
                             state.cloud_running = false;
                             state.cloud_synced_session = None;
                             state.cloud_phase = cloud::CloudPhase::Failed;
-                            state.cloud_detail = "稳定 ID 保存失败，本次云同步已取消；请重试".into();
+                            state.cloud_detail =
+                                "稳定 ID 保存失败，本次云同步已取消；请重试".into();
                         }
                     });
                     render();
@@ -3889,21 +4281,54 @@ mod host {
                 }
                 let cloud_decision = update(|state| -> (Option<cloud::CloudRun>, bool, bool) {
                     if !crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
-                        if state.cloud_deferred_sync.as_ref().is_none_or(|pending| pending.session != session || pending.account != state.cloud_persisted.account_id) {
-                            state.cloud_deferred_sync = Some(crate::cloud::DeferredSync::new(session, state.cloud_persisted.account_id.clone()));
+                        if state.cloud_deferred_sync.as_ref().is_none_or(|pending| {
+                            pending.session != session
+                                || pending.account != state.cloud_persisted.account_id
+                        }) {
+                            state.cloud_deferred_sync = Some(crate::cloud::DeferredSync::new(
+                                session,
+                                state.cloud_persisted.account_id.clone(),
+                            ));
                         }
-                        if let Some(pending) = state.cloud_deferred_sync.as_mut() { pending.defer_reply(&request_id); }
-                        state.cloud_detail = "存档同步等待授权完成；若未自动继续，请点检查绑定或同步".into();
+                        if let Some(pending) = state.cloud_deferred_sync.as_mut() {
+                            pending.defer_reply(&request_id);
+                        }
+                        state.cloud_detail =
+                            "存档同步等待授权完成；若未自动继续，请点检查绑定或同步".into();
                         return (None, false, false);
                     }
-                    let completed_deferred = state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.session == session && pending.account == state.cloud_persisted.account_id && pending.accepts(&request_id));
-                    if completed_deferred && (state.cloud_running || !state.cloud_bound || state.cloud_persisted.credential.is_empty() || state.cloud_persisted.device_rotation_account.is_some() || state.cloud_redeemed.is_some() || !state.connected) {
-                        state.cloud_deferred_sync.as_mut().unwrap().defer_reply(&request_id);
+                    let completed_deferred =
+                        state.cloud_deferred_sync.as_ref().is_some_and(|pending| {
+                            pending.session == session
+                                && pending.account == state.cloud_persisted.account_id
+                                && pending.accepts(&request_id)
+                        });
+                    if completed_deferred
+                        && (state.cloud_running
+                            || !state.cloud_bound
+                            || state.cloud_persisted.credential.is_empty()
+                            || state.cloud_persisted.device_rotation_account.is_some()
+                            || state.cloud_redeemed.is_some()
+                            || !state.connected)
+                    {
+                        state
+                            .cloud_deferred_sync
+                            .as_mut()
+                            .unwrap()
+                            .defer_reply(&request_id);
                         return (None, false, false);
                     }
-                    if completed_deferred { state.cloud_synced_session = None; }
+                    if completed_deferred {
+                        state.cloud_synced_session = None;
+                    }
                     if std::mem::take(&mut state.cloud_persist_failure) {
-                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
+                        if completed_deferred {
+                            state
+                                .cloud_deferred_sync
+                                .as_mut()
+                                .unwrap()
+                                .handoff(&request_id);
+                        }
                         let run = state.cloud_reread.clone().unwrap_or(cloud::CloudRun {
                             generation: state.cloud_generation,
                             session,
@@ -3932,18 +4357,32 @@ mod host {
                             .as_ref()
                             .is_some_and(|transfer| transfer.started);
                     if state.cloud_pending.is_some() && state.cloud_reread.is_some() {
-                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
+                        if completed_deferred {
+                            state
+                                .cloud_deferred_sync
+                                .as_mut()
+                                .unwrap()
+                                .handoff(&request_id);
+                        }
                         (state.cloud_reread.take(), false, false)
                     } else if let Some(run) = state
                         .cloud_reread
                         .clone()
                         .filter(|run| run.session == session)
                     {
-                        if completed_deferred { state.cloud_deferred_sync.as_mut().unwrap().handoff(&request_id); }
+                        if completed_deferred {
+                            state
+                                .cloud_deferred_sync
+                                .as_mut()
+                                .unwrap()
+                                .handoff(&request_id);
+                        }
                         state.cloud_reread = None;
                         (Some(run), false, false)
                     } else if eligible {
-                        if completed_deferred { state.cloud_deferred_sync = None; }
+                        if completed_deferred {
+                            state.cloud_deferred_sync = None;
+                        }
                         state.cloud_synced_session = Some(session);
                         state.cloud_generation = state.cloud_generation.wrapping_add(1);
                         state.cloud_conflict_retries = 0;
@@ -3959,7 +4398,11 @@ mod host {
                             false,
                         )
                     } else if completed_deferred {
-                        state.cloud_deferred_sync.as_mut().unwrap().defer_reply(&request_id);
+                        state
+                            .cloud_deferred_sync
+                            .as_mut()
+                            .unwrap()
+                            .defer_reply(&request_id);
                         state.cloud_detail = "自动同步等待手环空闲；如未继续，请点同步".into();
                         (None, false, false)
                     } else if state.cloud_pending.is_some()
@@ -3973,7 +4416,11 @@ mod host {
                     }
                 });
                 update(|state| {
-                    if state.cloud_deferred_sync.as_ref().is_some_and(|pending| pending.exhausted()) {
+                    if state
+                        .cloud_deferred_sync
+                        .as_ref()
+                        .is_some_and(|pending| pending.exhausted())
+                    {
                         state.cloud_detail = "自动同步等待重读次数已用完，请点同步重试".into();
                     }
                 });
@@ -4078,9 +4525,16 @@ mod host {
                 clear_request(&request_id);
                 let cloud_put = update(|state| {
                     let cloud = state.save_put_session == Some(session)
-                        && state.cloud_put_run.as_ref().is_some_and(|run| cloud::band_write_live(state, run));
-                    if cloud { state.save_put_session = None; }
-                    if cloud { state.cloud_put_run = None; }
+                        && state
+                            .cloud_put_run
+                            .as_ref()
+                            .is_some_and(|run| cloud::band_write_live(state, run));
+                    if cloud {
+                        state.save_put_session = None;
+                    }
+                    if cloud {
+                        state.cloud_put_run = None;
+                    }
                     cloud
                 });
                 if cloud_put {
@@ -4206,7 +4660,8 @@ mod host {
                             update(|state| {
                                 if state.session == session {
                                     state.saves_busy = false;
-                                    state.saves_error = "手环存档持续变化；云端数据已保留，请手动同步重试".into();
+                                    state.saves_error =
+                                        "手环存档持续变化；云端数据已保留，请手动同步重试".into();
                                     state.status = state.saves_error.clone();
                                     state.status_kind = StatusKind::Warn;
                                 }
@@ -4232,7 +4687,9 @@ mod host {
                     if state.cloud_pending.is_some() {
                         true
                     } else {
-                        if state.cloud_deferred_sync.is_none() && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate) {
+                        if state.cloud_deferred_sync.is_none()
+                            && crate::cloud::automatic_cloud_start_allowed(&state.cloud_redeem_gate)
+                        {
                             state.cloud_phase = cloud::CloudPhase::Failed;
                             state.cloud_detail = "无法重新读取手环存档，请重试".into();
                             state.cloud_running = false;
@@ -4299,7 +4756,9 @@ mod host {
                 let mut resumed_now = false;
                 let mut next_index = 0;
                 update(|state| {
-                    if let Some(item) = state.transfer.as_mut() {
+                    if let Some(item) = state.transfer.as_mut()
+                        && ready_response_is_expected(item.waiting_ready, item.ready)
+                    {
                         apply_ready(item, resume_from, resume_bytes, &resume_path, resumed);
                         resumed_now = item.resumed;
                         next_index = item.next_index;
@@ -4428,7 +4887,7 @@ mod host {
                         item.in_flight_bytes = 0;
                         item.retry_count = item.retry_count.saturating_add(1);
                         item.gap_streak = item.gap_streak.saturating_add(1);
-                        item.window_size = (item.window_size / 2).max(2);
+                        item.window_size = (item.window_size / 2).max(1);
                         item.last_ack_ms = now_ms();
                         item.last_progress_ms = now_ms();
                         healed = true;
@@ -4481,30 +4940,13 @@ mod host {
             }
             Some("stella.files.complete") => {
                 update(|state| {
-                    state.transfer = None;
-                    state.transfer_tick_armed = false;
-                    state.pack_meta = None;
-                    state.pack_files = Vec::new();
-                    state.verify_pack = None;
-                    state.verify_request = None;
-                    state.verify_attempts = 0;
-                    state.resume = None;
+                    finish_transfer(state, true);
                     state.cache_bytes = 0;
                     state.cache_files = 0;
-                    state.status = "本章导入完成".into();
-                    state.status_kind = StatusKind::Good;
                 });
+                save_persisted();
                 render();
-                match pop_sync_queue() {
-                    Some((number, remaining)) => {
-                        tracing::info!(number, remaining, "starting queued pack");
-                        start_embedded_transfer(number).await;
-                    }
-                    None => arm_timer(
-                        POST_COMPLETE_DELAY_MS,
-                        json!({ "type": "stella.timer", "kind": "post-complete" }).to_string(),
-                    ),
-                }
+                arm_install_check(POST_COMPLETE_DELAY_MS, "verify-complete");
                 return false;
             }
             Some("stella.files.error") => {
@@ -4525,6 +4967,7 @@ mod host {
                     .map(str::to_string)
                     .unwrap_or_else(|| raw.clone());
                 let recoverable = [
+                    "busy",
                     "no-session",
                     "session-timeout",
                     "write-stall",
@@ -4536,6 +4979,7 @@ mod host {
                 if recoverable {
                     tracing::warn!(raw = %raw, "band lost the receive session; restarting from the persisted cursor");
                     let mut give_up = false;
+                    let busy = raw == "busy";
                     update(|state| {
                         if let Some(transfer) = state.transfer.as_mut() {
                             transfer.started = false;
@@ -4545,8 +4989,13 @@ mod host {
                             transfer.in_flight_bytes = 0;
                             transfer.session_losses = transfer.session_losses.saturating_add(1);
                             give_up = session_loss_exhausted(transfer.session_losses);
+                            transfer.restart_delay_ms = if busy {
+                                busy_retry_delay_ms(transfer.session_losses)
+                            } else {
+                                0
+                            };
                         }
-                        state.restart_transfer = state.transfer.is_some() && !give_up;
+                        state.restart_transfer = state.transfer.is_some() && !give_up && !busy;
                         state.status = if give_up {
                             "手环连续多次丢失接收会话，已暂停自动重试".into()
                         } else {
@@ -4567,6 +5016,9 @@ mod host {
                         return false;
                     }
                     render();
+                    if busy {
+                        arm_busy_transfer_restart();
+                    }
                     return false;
                 }
                 tracing::warn!(raw = %raw, ?code, "band rejected the import");
@@ -4798,7 +5250,10 @@ mod host {
             }
             return;
         }
-        if matches!(&action, Action::Nav(_) | Action::UseNative | Action::BackToLanding) {
+        if matches!(
+            &action,
+            Action::Nav(_) | Action::UseNative | Action::BackToLanding
+        ) {
             if pointer {
                 clear_pressed();
                 handle_action(action).await;
@@ -4855,8 +5310,14 @@ mod host {
     }
     async fn wake_deferred_manually() {
         update(|state| {
-            let Some(pending) = state.cloud_deferred_sync.as_mut() else { return; };
-            if pending.session != state.session || pending.account != state.cloud_persisted.account_id { return; }
+            let Some(pending) = state.cloud_deferred_sync.as_mut() else {
+                return;
+            };
+            if pending.session != state.session
+                || pending.account != state.cloud_persisted.account_id
+            {
+                return;
+            }
             let old = pending.retry_manually();
             if let Some(id) = old {
                 if state.request.clear_if_matches(&id) {
@@ -4865,7 +5326,8 @@ mod host {
                 }
             }
         });
-        handle_timer(&json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string()).await;
+        handle_timer(&json!({ "type": "stella.timer", "kind": "cloud-deferred" }).to_string())
+            .await;
     }
     async fn handle_action(action: Action) {
         match action {
@@ -5000,20 +5462,25 @@ mod host {
             Action::CloudSession => {
                 cloud::session().await;
                 wake_deferred_manually().await;
-            },
+            }
             Action::CloudMigrate => match confirm_cloud_migration() {
                 Ok(true) => {
                     let session = update(|state| {
                         state.cloud_synced_session = None;
                         state.cloud_detail = "已确认将当前手环存档迁入新账号，正在同步…".into();
-                        (state.cloud_bound && !state.cloud_persisted.credential.is_empty()
-                            && state.connected && state.save_revision_supported)
+                        (state.cloud_bound
+                            && !state.cloud_persisted.credential.is_empty()
+                            && state.connected
+                            && state.save_revision_supported)
                             .then_some(state.session)
                     });
                     if let Some(session) = session {
                         request_band_operation(cloud::BandOperation::List { session }).await;
                     } else {
-                        set_status(StatusKind::Info, "已确认迁移；连接手环并完成 QQ 绑定后将同步");
+                        set_status(
+                            StatusKind::Info,
+                            "已确认迁移；连接手环并完成 QQ 绑定后将同步",
+                        );
                     }
                 }
                 Ok(false) => {}
@@ -5022,7 +5489,8 @@ mod host {
             Action::CloudSync => {
                 if update(|state| state.cloud_persisted.account_migration_pending) {
                     update(|state| {
-                        state.cloud_detail = "账号已切换；请先确认是否将当前手环存档迁入新账号".into();
+                        state.cloud_detail =
+                            "账号已切换；请先确认是否将当前手环存档迁入新账号".into();
                     });
                     render();
                     return;
@@ -5287,7 +5755,10 @@ mod host {
         }
     }
     impl wit::exports::astrobox::psys_plugin_v4::http::Guest for ImportPlugin {
-        async fn handle(server_id: u32, request: psys_host::http_server::Request) -> psys_host::http_server::Response {
+        async fn handle(
+            server_id: u32,
+            request: psys_host::http_server::Request,
+        ) -> psys_host::http_server::Response {
             server::handle(server_id, request).await
         }
     }
@@ -5364,9 +5835,10 @@ mod host {
 mod tests {
     use crate::TransferMode;
     use crate::{
-        INITIAL_WINDOW, Keepalive, MAX_SAVE_SLOTS, SAVE_PROTOCOL, ack_timeout_ms, effective_mode,
-        gap_streak_exhausted, hello_reports_legacy, keepalive_action, major_version,
-        mark_first_hello_for_session, negotiated_window, pack_manifest_invalid, pack_verified,
+        INITIAL_WINDOW, Keepalive, MAX_SAVE_SLOTS, SAVE_PROTOCOL, ack_timeout_ms,
+        busy_restart_timer_matches, busy_retry_delay_ms, effective_mode, gap_streak_exhausted,
+        hello_reports_legacy, keepalive_action, major_version, mark_first_hello_for_session,
+        negotiated_window, pack_commit_verified, pack_manifest_invalid, ready_response_is_expected,
         saves, saves_capability_missing, session_loss_exhausted, wire_limit,
     };
     #[test]
@@ -5420,17 +5892,104 @@ mod tests {
         assert!(session_loss_exhausted(8));
         assert!(session_loss_exhausted(9));
     }
+
+    #[test]
+    fn busy_retries_back_off_and_cap_at_eight_seconds() {
+        assert_eq!(busy_retry_delay_ms(0), 1000);
+        assert_eq!(busy_retry_delay_ms(1), 1000);
+        assert_eq!(busy_retry_delay_ms(4), 4000);
+        assert_eq!(busy_retry_delay_ms(8), 8000);
+        assert_eq!(busy_retry_delay_ms(12), 8000);
+    }
+
+    #[test]
+    fn busy_restart_timer_only_runs_after_the_current_connection_attempt() {
+        assert!(!busy_restart_timer_matches(
+            Some(1),
+            2,
+            "transfer-a",
+            "transfer-a",
+            false,
+            false,
+            1000
+        ));
+        assert!(!busy_restart_timer_matches(
+            Some(1),
+            1,
+            "transfer-a",
+            "transfer-a",
+            false,
+            true,
+            1000
+        ));
+        assert!(busy_restart_timer_matches(
+            Some(2),
+            2,
+            "transfer-a",
+            "transfer-a",
+            false,
+            false,
+            1000
+        ));
+        assert!(!busy_restart_timer_matches(
+            Some(2),
+            2,
+            "transfer-a",
+            "transfer-a",
+            true,
+            false,
+            1000
+        ));
+        assert!(!busy_restart_timer_matches(
+            Some(2),
+            2,
+            "transfer-a",
+            "transfer-b",
+            false,
+            false,
+            1000
+        ));
+        assert!(!busy_restart_timer_matches(
+            Some(2),
+            2,
+            "transfer-a",
+            "transfer-a",
+            false,
+            false,
+            0
+        ));
+    }
     #[test]
     fn gap_streak_has_its_own_budget() {
         assert!(!gap_streak_exhausted(11));
         assert!(gap_streak_exhausted(12));
     }
     #[test]
-    fn completion_verification_requires_an_exact_pack_id() {
-        let installed = vec!["公共资源".to_string(), "共通线".to_string()];
-        assert!(pack_verified(&installed, "共通线"));
-        assert!(!pack_verified(&installed, "千岁线"));
-        assert!(!pack_verified(&installed, ""));
+    fn install_check_requires_this_transfer_commit_or_its_complete_receipt() {
+        assert!(pack_commit_verified(
+            Some("transfer-a"),
+            "transfer-a",
+            false
+        ));
+        assert!(!pack_commit_verified(
+            Some("old-transfer"),
+            "transfer-a",
+            true
+        ));
+        assert!(!pack_commit_verified(
+            Some("old-transfer"),
+            "transfer-a",
+            false
+        ));
+        assert!(pack_commit_verified(None, "transfer-a", true));
+        assert!(!pack_commit_verified(None, "transfer-a", false));
+        assert!(!pack_commit_verified(None, "", true));
+    }
+    #[test]
+    fn duplicate_ready_is_ignored_after_first_acceptance() {
+        assert!(ready_response_is_expected(true, false));
+        assert!(!ready_response_is_expected(false, false));
+        assert!(!ready_response_is_expected(false, true));
     }
     #[test]
     fn 线上尺寸上限是约定值() {
@@ -5445,25 +6004,16 @@ mod tests {
     fn 飞行窗口按手环上报的接收窗口协商() {
         let steady = TransferMode::Steady;
         let turbo = TransferMode::Turbo;
-        assert_eq!(negotiated_window(steady, None, 2), 3);
-        assert_eq!(negotiated_window(steady, Some(4), 2), 3);
-        assert_eq!(negotiated_window(steady, Some(64), 2), 3);
+        assert_eq!(negotiated_window(steady, None, 2), 1);
+        assert_eq!(negotiated_window(steady, Some(4), 2), 1);
+        assert_eq!(negotiated_window(steady, Some(64), 2), 1);
         assert_eq!(negotiated_window(steady, None, 3), INITIAL_WINDOW);
-        assert_eq!(
-            negotiated_window(steady, Some(12), 3),
-            steady.params().window_cap
-        );
-        assert_eq!(negotiated_window(steady, Some(4), 3), 2);
-        assert_eq!(negotiated_window(steady, Some(1), 3), 2);
-        assert_eq!(
-            negotiated_window(steady, Some(64), 3),
-            steady.params().window_cap
-        );
-        assert_eq!(negotiated_window(turbo, Some(16), 3), 8);
-        assert_eq!(
-            negotiated_window(turbo, None, 3),
-            turbo.params().initial_window
-        );
+        assert_eq!(negotiated_window(steady, Some(12), 3), 1);
+        assert_eq!(negotiated_window(steady, Some(4), 3), 1);
+        assert_eq!(negotiated_window(steady, Some(1), 3), 1);
+        assert_eq!(negotiated_window(steady, Some(64), 3), 1);
+        assert_eq!(negotiated_window(turbo, Some(16), 3), 1);
+        assert_eq!(negotiated_window(turbo, None, 3), 1);
     }
     #[test]
     fn 累计确认的停滞窗口有上下限() {

@@ -69,6 +69,7 @@ fn summary(snapshot: &Snapshot) -> Node {
         actions::SYNC_ALL,
         pending > 0
             && !snapshot.is_transferring()
+            && !snapshot.verifying_install
             && snapshot.device.connected
             && snapshot.device.alive
             // 1.x 旧代游戏读不了 2.0 的资源包：同步入口整体禁用，
@@ -153,7 +154,7 @@ fn chapter_row(snapshot: &Snapshot, pack: &PackView) -> Node {
         .child(meta(pack.meta_line()));
 
     // 1.x 旧代：单章同步/继续一并禁用（原因由 legacy_notice 卡说）。
-    let sync_enabled = !snapshot.is_transferring() && !snapshot.band_game_legacy;
+    let sync_enabled = !snapshot.is_transferring() && !snapshot.verifying_install && !snapshot.band_game_legacy;
     let action = if pack.active {
         state_badge("传输中", StatusKind::Warn)
     } else if is_resume {
@@ -517,6 +518,24 @@ mod tests {
                 "1.x 旧代时章节按钮必须禁用"
             );
             assert_eq!(chip.get("on.click"), None);
+        }
+    }
+
+    #[test]
+    fn install_verification_blocks_single_and_bulk_pushes() {
+        let mut snapshot = demo();
+        snapshot.transfer = None;
+        snapshot.library[0].installed = false;
+        snapshot.library[0].active = false;
+        let sync = actions::sync_id(snapshot.library[0].number);
+        let enabled = render(&snapshot);
+        for id in [actions::SYNC_ALL, sync.as_str()] {
+            assert_eq!(enabled.find(|node| node.get("on.click") == Some(id)).len(), 1);
+        }
+        snapshot.verifying_install = true;
+        let tree = render(&snapshot);
+        for id in [actions::SYNC_ALL, sync.as_str()] {
+            assert!(tree.find(|node| node.get("on.click") == Some(id)).is_empty());
         }
     }
 

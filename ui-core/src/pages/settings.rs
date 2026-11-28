@@ -65,7 +65,7 @@ fn chunk_settings(snapshot: &Snapshot) -> Node {
             ),
             (
                 "飞行窗口",
-                format!("{}→{} 片", params.initial_window, params.window_cap),
+                format!("{} 片", params.window_cap),
             ),
             (
                 "停滞判定",
@@ -358,7 +358,7 @@ mod tests {
                 "{id} 应该恰好一个入口"
             );
         }
-        for value in ["4 片 / 90 ms", "6→10 片", "1.5 秒", "60 ms"] {
+        for value in ["1 片 / 90 ms", "1 片", "1.5 秒", "60 ms"] {
             assert!(
                 texts.iter().any(|text| text.contains(value)),
                 "缺参数 {value}：{texts:?}"

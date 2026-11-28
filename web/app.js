@@ -223,7 +223,8 @@ function pushHTML(){
   if (S?.bandGameLegacy) notices.push(`<p class="notice warn">手环上《星光咖啡馆与死神之蝶》版本过旧，请先更新手环应用再同步。</p>`);
   if (S?.error) notices.push(`<p class="notice bad">${esc(S.error.code||'出错')}：${esc(S.error.detail||'')}</p>`);
   if (S?.installedBroken?.length) notices.push(`<p class="notice warn">有 ${S.installedBroken.length} 个已装资源包读不出来，建议重传：${esc(S.installedBroken.join('、'))}</p>`);
-  const ready = connected && !!S?.device?.alive && !(S?.transfer?.started && !S.transfer.stalled) && !S?.bandGameLegacy;
+  if (S?.verifyingInstall) notices.push('<p class="notice warn">正在核对手环安装状态…</p>');
+  const ready = connected && !!S?.device?.alive && !(S?.transfer?.started && !S.transfer.stalled) && !S?.bandGameLegacy && !S?.verifyingInstall;
   return `
   ${!connected ? `<button class="btn block" style="margin-bottom:8px" ${actionPending?'disabled':''} onclick="act('connect')">连接手环</button>` : ''}
   ${connected ? `<button class="btn ghost block" style="margin-bottom:12px" ${actionPending?'disabled':''} onclick="act('launch')">打开《星光咖啡馆与死神之蝶》</button>` : ''}
@@ -455,7 +456,7 @@ function settingsHTML(){
   return `
   <div class="sec">传输</div>
   <div class="panel">
-    <div class="set-row"><div class="l"><div class="t">分片档位</div><div class="d">${S?.turboBlocked?esc(S.turboBlocked):'正常档窗口 6–10 片；激进档 12 片起，近距离更快'}</div></div>
+    <div class="set-row"><div class="l"><div class="t">分片档位</div><div class="d">${S?.turboBlocked?esc(S.turboBlocked):'两档均逐片确认；默认分片为 16 KB / 32 KB'}</div></div>
       <div class="seg"><button class="${mode==='steady'?'on':''}" onclick="act('mode:steady')">正常</button><button class="${mode==='turbo'?'on':''}" onclick="act('mode:turbo')">激进</button></div></div>
     <div class="set-row"><div class="l"><div class="t">连接后自动打开游戏</div><div class="d">连上手环后顺带把《星光咖啡馆与死神之蝶》调到前台</div></div>
       <div class="sw ${auto?'on':''}" onclick="act('auto-launch:${auto?'off':'on'}')"></div></div>

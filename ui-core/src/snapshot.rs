@@ -31,7 +31,7 @@ pub const NAV_PREFIX: &str = "nav:";
 /// 分片可选项。32 KB 只在手环能力协商允许时使用；旧应用自动压回 16 KB。
 pub const CHUNK_OPTIONS: [usize; 3] = [8192, 16384, 32768];
 
-/// 正常档及时确认，激进档减少确认消息但丢片要重发整窗。
+/// 两档都逐片确认，激进档使用更大的默认分片。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransferMode {
     Steady,
@@ -72,19 +72,19 @@ impl TransferMode {
     }
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::Steady => "每 4 片确认一次：丢片立刻补，最稳",
-            Self::Turbo => "分片翻倍、写满一窗才确认：最快，丢片要重发一整窗",
+            Self::Steady => "逐片确认，默认使用 16 KB 分片",
+            Self::Turbo => "逐片确认，默认使用 32 KB 分片",
         }
     }
     pub const fn params(self) -> ModeParams {
         match self {
             Self::Steady => ModeParams {
                 chunk_bytes: 16384,
-                initial_window: 6,
-                window_cap: 10,
-                inflight_bytes: 128 * 1024,
+                initial_window: 1,
+                window_cap: 1,
+                inflight_bytes: 16 * 1024,
                 wire_bytes: 32 * 1024,
-                ack_every: 4,
+                ack_every: 1,
                 ack_ms: 90,
                 tick_ms: 60,
                 stall_floor_ms: 1500,
@@ -92,12 +92,12 @@ impl TransferMode {
             },
             Self::Turbo => ModeParams {
                 chunk_bytes: 32768,
-                initial_window: 6,
-                window_cap: 8,
-                inflight_bytes: 256 * 1024,
+                initial_window: 1,
+                window_cap: 1,
+                inflight_bytes: 32 * 1024,
                 wire_bytes: 48 * 1024,
-                ack_every: 8,
-                ack_ms: 1200,
+                ack_every: 1,
+                ack_ms: 90,
                 tick_ms: 25,
                 stall_floor_ms: 6000,
                 give_up_stalls: 4,
@@ -124,13 +124,12 @@ mod transfer_mode_tests {
         assert!(
             turbo.chunk_bytes > steady.chunk_bytes && turbo.inflight_bytes > steady.inflight_bytes
         );
-        assert!(turbo.ack_every > steady.ack_every && turbo.ack_ms > steady.ack_ms);
         assert!(turbo.stall_floor_ms >= turbo.ack_ms * 3);
         for mode in TransferMode::ALL {
             let params = mode.params();
             assert_eq!(TransferMode::parse(mode.wire()), Some(mode));
             assert!(CHUNK_OPTIONS.contains(&mode.default_chunk()));
-            assert!(params.initial_window <= params.window_cap);
+            assert_eq!((params.initial_window, params.window_cap, params.ack_every), (1, 1, 1));
             assert!(
                 params.ack_every
                     <= (params.inflight_bytes / params.chunk_bytes).min(params.window_cap)
@@ -929,6 +928,7 @@ pub struct Snapshot {
     /// 后者要么重传、要么清理注册表，用户得看得见才能决定。
     pub installed_broken: Vec<String>,
     pub transfer: Option<TransferView>,
+    pub verifying_install: bool,
     pub resume: Option<ResumeView>,
     /// 重连后手环应用已就绪、但断点回包还没到：界面在这段盲区里显示
     /// 「正在查询手环上的断点…」，而不是什么都不说。
@@ -1037,6 +1037,7 @@ impl Default for Snapshot {
             library_error: String::new(),
             installed: Vec::new(),
             transfer: None,
+            verifying_install: false,
             resume: None,
             resume_checking: false,
             cache_bytes: 0,
