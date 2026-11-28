@@ -85,6 +85,35 @@ fn wire_limit(params: ModeParams, chunk_bytes: usize) -> usize {
 fn negotiated_window(_mode: TransferMode, _receive_window: Option<u64>, _protocol: u32) -> usize {
     1
 }
+
+fn band_10_chunk_limit(device_name: &str, max_chunk: usize) -> usize {
+    let name = device_name
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let is_band_10 = [
+        "小米手环10",
+        concat!("xiaomi", "smart", "band", "10"),
+        concat!("mi", "band", "10"),
+        "xiaomiband10",
+        "mismartband10",
+        "miband10",
+    ]
+    .iter()
+    .filter_map(|prefix| name.strip_prefix(prefix))
+    .any(|suffix| matches!(suffix, "" | "nfc" | "nfc版" | "陶瓷版" | "ceramicedition"));
+    if is_band_10 {
+        max_chunk.min(4 * 1024)
+    } else {
+        max_chunk
+    }
+}
+
+fn effective_chunk_bytes(preferred: usize, device_limit: usize) -> usize {
+    preferred.min(device_limit).max(1024)
+}
+
 fn ack_timeout_ms(mode: TransferMode, rtt_ms: u64) -> u64 {
     let params = mode.params();
     let ceiling = params.stall_floor_ms.max(5000);
@@ -1376,7 +1405,8 @@ mod host {
                 state.save_protocol.is_some(),
             );
             state.turbo_blocked = blocked;
-            let chunk_bytes = state.chunk_bytes.min(state.band_chunk_bytes).max(1024);
+            let chunk_bytes =
+                super::effective_chunk_bytes(state.chunk_bytes, state.band_chunk_bytes);
             let chunks = build_chunks(&files, chunk_bytes);
             let count = chunks.len();
             let matches_resume = state
@@ -3450,13 +3480,23 @@ mod host {
             if state.chunk_bytes == size {
                 return;
             }
+            let previous_size =
+                super::effective_chunk_bytes(state.chunk_bytes, state.band_chunk_bytes);
+            state.chunk_bytes = size;
+            let effective_size = super::effective_chunk_bytes(size, state.band_chunk_bytes);
+            if previous_size == effective_size {
+                message = format!(
+                    "分片偏好已设为 {}，当前设备仍使用 {}",
+                    chunk_label(size),
+                    chunk_label(effective_size)
+                );
+                return;
+            }
             let busy = state
                 .transfer
                 .as_ref()
                 .map(|transfer| transfer.started)
                 .unwrap_or(false);
-            let size = size.min(state.band_chunk_bytes).max(1024);
-            state.chunk_bytes = size;
             let (mode, _) = effective_mode(
                 state.transfer_mode,
                 state.sync_protocol,
@@ -3464,9 +3504,9 @@ mod host {
                 state.save_protocol.is_some(),
             );
             let count = if state.pack_meta.is_some() {
-                let chunks = build_chunks(&state.pack_files, size);
+                let chunks = build_chunks(&state.pack_files, effective_size);
                 let count = chunks.len();
-                let limits = TransferLimits::new(mode, size);
+                let limits = TransferLimits::new(mode, effective_size);
                 state.transfer = Some(transfer_with_chunks(
                     limits,
                     chunks,
@@ -3484,17 +3524,20 @@ mod host {
                 kind = StatusKind::Warn;
                 message = format!(
                     "已切换为 {} 分片，当前同步已取消（断点作废），请重新点同步",
-                    chunk_label(size)
+                    chunk_label(effective_size)
                 );
             } else if state.resume.is_some() {
                 state.resume = None;
                 kind = StatusKind::Warn;
                 message = format!(
                     "分片大小已设为 {}，与未完成传输不一致，断点已作废",
-                    chunk_label(size)
+                    chunk_label(effective_size)
                 );
             } else if count > 0 {
-                message = format!("分片大小已设为 {}，共 {count} 个分片", chunk_label(size));
+                message = format!(
+                    "分片大小已设为 {}，共 {count} 个分片",
+                    chunk_label(effective_size)
+                );
             } else {
                 message = format!("分片大小已设为 {}", chunk_label(size));
             }
@@ -4092,6 +4135,8 @@ mod host {
                     .and_then(Value::as_u64)
                     .unwrap_or(DEFAULT_CHUNK_BYTES as u64)
                     .clamp(1024, 64 * 1024) as usize;
+                let band_max_chunk =
+                    update(|state| super::band_10_chunk_limit(&state.device_name, band_max_chunk));
                 let batch_chunks = message
                     .get("batchChunks")
                     .and_then(Value::as_u64)
@@ -4118,7 +4163,6 @@ mod host {
                     state.sync_protocol = sync_protocol;
                     state.supports_ping = sync_protocol >= 3;
                     state.turbo_blocked = blocked;
-                    state.chunk_bytes = state.chunk_bytes.min(band_max_chunk).max(1024);
                     state.batch_chunks = if batch_chunks > 1 { batch_chunks } else { 0 };
                     state.batch_bytes = batch_bytes;
                     state.band_game_legacy = hello_reports_legacy(&version, supports_saves);
@@ -5836,11 +5880,47 @@ mod tests {
     use crate::TransferMode;
     use crate::{
         INITIAL_WINDOW, Keepalive, MAX_SAVE_SLOTS, SAVE_PROTOCOL, ack_timeout_ms,
-        busy_restart_timer_matches, busy_retry_delay_ms, effective_mode, gap_streak_exhausted,
-        hello_reports_legacy, keepalive_action, major_version, mark_first_hello_for_session,
-        negotiated_window, pack_commit_verified, pack_manifest_invalid, ready_response_is_expected,
-        saves, saves_capability_missing, session_loss_exhausted, wire_limit,
+        band_10_chunk_limit, busy_restart_timer_matches, busy_retry_delay_ms,
+        effective_chunk_bytes, effective_mode, gap_streak_exhausted, hello_reports_legacy,
+        keepalive_action, major_version, mark_first_hello_for_session, negotiated_window,
+        pack_commit_verified, pack_manifest_invalid, ready_response_is_expected, saves,
+        saves_capability_missing, session_loss_exhausted, wire_limit,
     };
+
+    #[test]
+    fn band_10_chunk_limit_preserves_other_models_and_smaller_limits() {
+        for name in [
+            "小米手环10 NFC版",
+            "小米手环10 陶瓷版",
+            "Xiaomi Smart Band 10",
+            "Xiaomi Smart Band 10 Ceramic Edition",
+            "Mi Band 10 NFC",
+            "xiaomiband10",
+            "mismartband10",
+            "miband10",
+        ] {
+            assert_eq!(band_10_chunk_limit(name, 16384), 4096);
+            assert_eq!(band_10_chunk_limit(name, 2048), 2048);
+        }
+        for name in [
+            "小米手环10 Pro",
+            "Xiaomi Smart Band 10 Pro",
+            "小米手环11",
+            "Xiaomi Watch S4",
+        ] {
+            assert_eq!(band_10_chunk_limit(name, 16384), 16384);
+        }
+    }
+
+    #[test]
+    fn switching_from_band_10_restores_the_preferred_chunk_size() {
+        let preferred = 16384;
+        let band_limit = band_10_chunk_limit("小米手环10", preferred);
+        assert_eq!(effective_chunk_bytes(preferred, band_limit), 4096);
+        let pro_limit = band_10_chunk_limit("小米手环10 Pro", preferred);
+        assert_eq!(effective_chunk_bytes(preferred, pro_limit), 16384);
+    }
+
     #[test]
     fn 第零包是合法包而缺清单的才是坏包() {
         assert!(!pack_manifest_invalid(
