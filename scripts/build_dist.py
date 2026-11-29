@@ -34,6 +34,12 @@ def packaged_files() -> list[tuple[Path, str]]:
         candidate = ROOT / name
         if candidate.is_file():
             items.append((candidate, name))
+        elif candidate.is_dir():
+            # 目录条目：递归收集所有文件（字体等成组资源，manifest 只写目录名）。
+            # 包内路径保持相对结构，宿主解包后仍在同一子目录下。
+            for path in sorted(candidate.rglob('*')):
+                if path.is_file():
+                    items.append((path, path.relative_to(ROOT).as_posix()))
         else:
             missing.append(name)
     if missing:
@@ -57,7 +63,7 @@ def main() -> int:
         raise SystemExit(f'--skip-build 需要已有 {DIST / ENTRY}')
 
     extra = packaged_files()
-    # 市场按 dist/<additional_files> 逐文件取包；ABP 与目录共用同一份内容。
+    # 市场按 dist/<additional_files> 取包；ABP 也读取同一份同步结果。
     for source, name in extra:
         target = DIST / name
         target.parent.mkdir(parents=True, exist_ok=True)

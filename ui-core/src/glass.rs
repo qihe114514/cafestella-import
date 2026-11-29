@@ -7,9 +7,9 @@
 //! 会**换底色**的容器才挂 `transition`；真机其实补不出跨帧过渡（见 theme.rs），
 //! 挂着只是让预览里的悬停好看一点，界面状态一律靠**换实色**表达。
 
-use super::errors::ErrorView;
-use super::human_bytes;
 use super::node::{Node, Tag, badge, label};
+use super::errors::ErrorView;
+use super::chunk_label;
 use super::snapshot::{Page, SessionStage, Snapshot, StatusKind};
 use super::theme::*;
 
@@ -40,87 +40,149 @@ pub fn note(text: impl Into<String>) -> Node {
     label(text, SIZE_TINY, TEXT_DIM)
 }
 
-/// 区块标签：卡片内部的**小标题**。
-///
-/// 刻意压到 12px + `TEXT_SUB`：区块标签是**指路牌**，不是内容 ——
-/// 做得跟主标题一样亮，界面上就有两处都在喊「看我」。
-pub fn group_title(text: &str) -> Node {
-    label(text, SIZE_SMALL, TEXT_SUB).weight(600).ls("0.02em")
-}
-
 // ---------------------------------------------------------------- 容器
+//
+// v3 起**只有一种容器**：[`group`]（成组列表）。
+// 旧的 `panel()` / `nested()` / `section()` / `section_with_action()` / `empty()`
+// 已整批删除 —— 它们是「每块内容一张卡」那套版式的零件，而宿主没有阴影、没有渐变，
+// 一屏等重的卡片分不出组（见下方 `group()` 的说明）。留着只会让人以为有两套版式可选。
 
-/// 一级面板：页面卡片、区块卡片。实色 + 一层极淡描边（在彩色壁纸上划边界）。
-pub fn panel(radius: u32) -> Node {
+// ---------------------------------------------------------------- 成组列表（v3 版式）
+//
+// iOS 的 inset grouped list：**一个圆角面装若干行**，行间 1px 细分隔线，
+// 组与组之间留白。替代旧版的「每块内容一张卡」——
+// 旧版在纯实色宿主上（没有阴影、没有渐变）会变成一屏等重的方块，分不出组。
+
+/// 成组列表容器：一个圆角实色面，左右内边距 `GROUP_PAD_X`，
+/// 行由调用方用 [`group_row`] / [`divider`] 拼出来。
+pub fn group() -> Node {
     Node::new(Tag::Div)
         .full()
         .column()
-        .radius(radius)
+        .radius(GROUP_RADIUS)
         .bg(SURFACE)
-        .border(1, STROKE)
+        .pad_x(GROUP_PAD_X)
         .transition(TRANSITION)
 }
 
-/// 二级块：卡片内嵌套的小块 / 列表行。
+/// 组内一行：上下 `GROUP_ROW_PAD_Y`，左右已由容器代劳。
+pub fn group_row(left: Node) -> Node {
+    Node::new(Tag::Div)
+        .full()
+        .row()
+        .align("center")
+        .gap(GAP)
+        .pad_y(GROUP_ROW_PAD_Y)
+        .child(left)
+}
+
+/// 组内一行，右侧跟一个固定的动作区。
 ///
-/// **不描边**：它跟一级面板的边界靠底色深浅（`SURFACE` → `SURFACE_SOFT`）区分，
-/// 再画一圈线就成了「盒子里套盒子」，页面会显脏。
-pub fn nested(radius: u32) -> Node {
+/// 右侧靠 `grow` 的空节点推开，**不用 `justify("between")`**：
+/// 那个走的是 `prop("justify-content", ...)` 逃生舱，不在宿主白名单里
+/// （见 theme.rs 的说明），推不开就会全挤在左边。
+pub fn group_row_with(left: Node, right: Node) -> Node {
+    group_row(left).child(Node::new(Tag::Div).grow(1.0)).child(right)
+}
+
+/// 行间分隔线。
+pub fn divider() -> Node {
+    Node::new(Tag::Div).full().h(GROUP_LINE_W).bg(STROKE_SOFT)
+}
+
+/// 长列表的**保底滚动区**：`Scroll` + `scroll("y")` + `maxh`。
+///
+/// ⚠️ 为什么必须有这一层：宿主 `ui-v3` 的元素树**是否随窗口纵向滚动，没有真机证据**
+/// （`ui-v3-proto/README.md` 里就写着 `SCROLL-AREA` 的能力尚无截图佐证）。
+/// 而 `scroll("y")` + `maxh` 是**旧版在真机上验证过可用**的写法。
+///
+/// 取舍：宁可让长列表自己滚（多一层滚动、手指落点需要适应），
+/// 也不能赌「整页会滚」—— 赌错的后果是章节列表和存档列表**到底部滚不动**，
+/// 那是核心功能不可达，比多一层滚动严重得多。
+///
+/// 短列表（一般 ≤6 行）不走这里，直接铺开：它们本来就不会超出窗口，
+/// 套一层滚动区只会让滚动行为变得不可预期。
+pub fn scroll_list(list: Node, max_height: u32) -> Node {
+    Node::new(Tag::Scroll)
+        .full()
+        .scroll("y")
+        .maxh(max_height)
+        .child(list)
+}
+
+/// 组标题（组外面、左侧的一行小字）。iOS 的 section header。
+///
+/// 返回的是**纵向容器**而不是一行文字：调用方一律写 `group_heading("明细").child(组)`，
+/// 如果这里返回 `P`，那个 `.child()` 会把整个列表塞进文字节点里 ——
+/// 真机上表现为「标题被挤成竖排、内容全糊在标题右边」。这个坑已经踩过一次。
+pub fn group_heading(text: &str) -> Node {
     Node::new(Tag::Div)
         .full()
         .column()
-        .radius(radius)
-        .bg(SURFACE_SOFT)
-        .transition(TRANSITION)
+        .pad_t(22)
+        .pad_b(8)
+        .pad_x(2)
+        .child(label(text, TYPE_META, TEXT_DIM))
 }
 
-/// 带区块标签的卡片。`hint` 是标签右侧的小字说明。
+/// 带右侧动作的组标题（「手环上的存档   3/20  刷新」）。
 ///
-/// 刻意**不画分隔线**：标签与内容之间的间距已经足够分组，
-/// 每个卡片都来一条横线只会把页面切碎。
-pub fn section(title: &str, hint: Option<String>) -> Node {
-    let mut head = Node::new(Tag::Div)
+/// 同样是**纵向容器**：第一行是标题行，调用方 `.child(组)` 时组会落在标题下面。
+pub fn group_heading_with(text: &str, right: Node) -> Node {
+    let head = Node::new(Tag::Div)
         .full()
         .row()
         .align("center")
-        .justify("between")
-        .gap(GAP_SM);
-    head = head.child(group_title(title));
-    if let Some(hint) = hint {
-        head = head.child(meta(hint));
+        .gap(GAP_SM)
+        .child(label(text, TYPE_META, TEXT_DIM).grow(1.0).shrink(1.0))
+        .child(right);
+    Node::new(Tag::Div).full().column().pad_t(22).pad_b(8).pad_x(2).child(head)
+}
+
+/// 右侧对数值：靠 `grow` 的空白推到最右，自身 `shrink(0)` 不被压窄。
+///
+/// 宿主没有 `text-align`，做不出真正的右对齐；这里靠「左侧 grow、右侧固定」
+/// 达成同样的视觉结果，而且换行时右侧整块一起移动。
+pub fn value(text: impl Into<String>) -> Node {
+    label(text, TYPE_BODY, TEXT_MAIN).shrink(0.0)
+}
+
+/// 行标题（章节名 / 设置项名）。
+pub fn row_title(text: impl Into<String>) -> Node {
+    label(text, TYPE_ROW, TEXT_MAIN)
+}
+
+/// 行说明（标题下面那一行小字）。
+pub fn row_detail(text: impl Into<String>) -> Node {
+    label(text, TYPE_META, TEXT_DIM)
+}
+
+/// 进度条：**分段点亮**，不用百分比宽度。
+///
+/// 宿主 `width` 只收 u32 像素（没有百分比），所以「一条轨道 + 一个百分比宽的填充」
+/// 做不出来。改成 N 个等宽小块，按百分比点亮前若干个 ——
+/// 渲染结果与宿主能力无关，只是看起来是虚线。
+pub fn progress_bar(percent: u32, segments: u32, height: u32, color: &str) -> Node {
+    let segments = segments.max(1);
+    let lit = ((percent.min(100) as u64 * segments as u64) / 100) as u32;
+    let mut bar = Node::new(Tag::Div).full().row().gap(2);
+    for index in 0..segments {
+        bar = bar.child(
+            Node::new(Tag::Div)
+                .grow(1.0)
+                .h(height)
+                .radius(height / 2)
+                .bg(if index < lit { color } else { TRACK }),
+        );
     }
-    panel(CARD_RADIUS).pad(CARD_PAD).gap(GAP).child(head)
+    bar
 }
 
-/// 带区块标签 + 右侧小动作按钮的卡片（「刷新」这类跟着列表走的小操作）。
-pub fn section_with_action(title: &str, hint: Option<String>, action: Node) -> Node {
-    let mut head = Node::new(Tag::Div)
-        .full()
-        .row()
-        .align("center")
-        .justify("between")
-        .gap(GAP_SM);
-    head = head.child(group_title(title));
-    head = head.child(action);
-    if let Some(hint) = hint {
-        head = head.child(meta(hint));
-    }
-    panel(CARD_RADIUS).pad(CARD_PAD).gap(GAP).child(head)
-}
-
-/// 空状态提示。
-pub fn empty(text: &str) -> Node {
-    nested(ROW_RADIUS)
-        .pad(14)
-        .align("center")
-        .child(label(text, SIZE_SMALL, TEXT_DIM))
-}
-
-/// 两栏键值行。
+/// 两栏键值行（`kv_grid` 的零件）。
 ///
 /// 键**固定宽度不许收缩**：4 个字的键（「请求超时」）在窄窗的两栏网格里只差几个像素
 /// 就会被压成「请求超 / 时」两行，看着像排版坏了。值那一侧才是允许变窄的。
-pub fn kv(key: &str, value: &str) -> Node {
+fn kv(key: &str, value: &str) -> Node {
     Node::new(Tag::Div)
         .full()
         .row()
@@ -185,36 +247,20 @@ fn skin(kind: ButtonKind, pressed: bool, _on: bool) -> Skin {
     match kind {
         ButtonKind::Primary | ButtonKind::Chip => Skin {
             fg: BUTTON_PRIMARY_TEXT,
-            bg: if pressed {
-                BUTTON_PRIMARY_PRESSED
-            } else {
-                BUTTON_PRIMARY
-            },
+            bg: if pressed { BUTTON_PRIMARY_PRESSED } else { BUTTON_PRIMARY },
         },
         ButtonKind::Ghost => Skin {
             fg: BUTTON_GHOST_TEXT,
-            bg: if pressed {
-                BUTTON_GHOST_PRESSED
-            } else {
-                BUTTON_GHOST
-            },
+            bg: if pressed { BUTTON_GHOST_PRESSED } else { BUTTON_GHOST },
         },
         // 行内中性：静止时就是一行亮字，按下给一点底色作为反馈。
         ButtonKind::Quiet => Skin {
             fg: TEXT_SUB,
-            bg: if pressed {
-                BUTTON_GHOST_PRESSED
-            } else {
-                TRANSPARENT
-            },
+            bg: if pressed { BUTTON_GHOST_PRESSED } else { TRANSPARENT },
         },
         ButtonKind::Danger => Skin {
             fg: BUTTON_DANGER_TEXT,
-            bg: if pressed {
-                BUTTON_DANGER_PRESSED
-            } else {
-                BUTTON_DANGER
-            },
+            bg: if pressed { BUTTON_DANGER_PRESSED } else { BUTTON_DANGER },
         },
     }
 }
@@ -225,22 +271,34 @@ fn skin(kind: ButtonKind, pressed: bool, _on: bool) -> Skin {
 /// 没有模糊、没有渐变、没有描边、没有阴影、没有缩放动效，内部也没有子元素 ——
 /// 试过做玻璃按钮，这个宿主给不了（`prop()` 逃生舱对 `background` / `box-shadow`
 /// 全是空操作，见 docs/插件开发注意事项.md 6.2），与其做个不像的，不如退回最朴素的形态。
-pub fn button(
+pub fn button(kind: ButtonKind, text: &str, action: &str, enabled: bool, snapshot: &Snapshot) -> Node {
+    let inline = kind.inline();
+    geometry(kind, text, action, enabled, snapshot, if inline { CHIP_FONT } else { BUTTON_FONT }, if inline { CHIP_PAD_Y } else { BUTTON_PAD_Y }, if inline { CHIP_PAD_X } else { BUTTON_PAD_X })
+}
+
+/// 按钮的几何与交互，字号/内边距由调用方指定。
+///
+/// 抽出来是为了让[`hero_button`]复用同一套配色与按下逻辑 ——
+/// 只放宽尺寸，不改外观规则（仍然是实色、无模糊、无渐变、无子元素）。
+fn geometry(
     kind: ButtonKind,
     text: &str,
     action: &str,
     enabled: bool,
     snapshot: &Snapshot,
+    font: u32,
+    pad_y: u32,
+    pad_x: u32,
 ) -> Node {
     let inline = kind.inline();
     let pressed = enabled && snapshot.is_pressed(action);
     let look = skin(kind, pressed, false);
 
     let node = Node::text(Tag::Button, text)
-        .size(if inline { CHIP_FONT } else { BUTTON_FONT })
+        .size(font)
         .fg(look.fg)
-        .pad_x(if inline { CHIP_PAD_X } else { BUTTON_PAD_X })
-        .pad_y(if inline { CHIP_PAD_Y } else { BUTTON_PAD_Y })
+        .pad_x(pad_x)
+        .pad_y(pad_y)
         .radius(if inline { CHIP_RADIUS } else { BUTTON_RADIUS })
         // flex 子项默认可收缩：不显式禁掉的话，列表行/导航里的按钮会被压窄、文字折成两行。
         .shrink(0.0)
@@ -249,9 +307,26 @@ pub fn button(
     if !enabled {
         return node.disabled().opacity(0.42);
     }
-    node.click(action)
-        .press(&super::actions::press_id(action))
-        .hover(&hover_key(action))
+    node.click(action).press(&super::actions::press_id(action)).hover(&hover_key(action))
+}
+
+/// **引导页的主入口按钮**：比常规主按钮明显大一圈。
+///
+/// 为什么单独做一个而不是把 [`BUTTON_HEIGHT`] 调大：那个值是全界面的按钮基准，
+/// 一动就会挤坏原生界面里所有页的排版（比如设置页的行内按钮、存档行的操作区）。
+/// 而这里要的只是「主面板上最显眼的那个东西」—— 它是整个插件唯一的入口，
+/// 用户在插件面板里第一眼找不到它，就等于插件不可用。
+///
+/// 几何：**56 高 / 17px 字 / 左右 20 内边距 / 胶囊圆角**。
+/// 比常规 48/15/16 大一号，但没大到和页面标题抢眼（标题 22px）。
+pub fn hero_button(text: &str, action: &str, enabled: bool, snapshot: &Snapshot) -> Node {
+    geometry(ButtonKind::Primary, text, action, enabled, snapshot, HERO_FONT, HERO_PAD_Y, HERO_PAD_X)
+        // 高度钉死：只靠内边距逼近时，不同字体的行高差几个像素就会变成 54 或 58。
+        // 宿主里给死高度后文字不会垂直居中，所以**内边距仍然保留**（两者一起用）。
+        .h(HERO_HEIGHT)
+        // **占满整行**：主入口是引导页上唯一要做的事，一个内容宽度的胶囊
+        // 在空白页面上看着像普通按钮。撑满后才是一眼就能按到的那个东西。
+        .full()
 }
 
 /// 主操作按钮。
@@ -322,8 +397,8 @@ fn segmented_sized(
         } else if *active {
             // 选中态只有**一层实色**：渐变/内高光/外投影在真机上都是空操作，不再下发。
             item = item
-                .fg(TEXT_MAIN)
-                .bg(SURFACE_STRONG)
+                .fg(BUTTON_PRIMARY_TEXT)
+                .bg(ACCENT_DEEP)
                 .click(action)
                 .press(&super::actions::press_id(action))
                 .hover(&hover_key(action));
@@ -341,35 +416,6 @@ fn segmented_sized(
     bar
 }
 
-/// 横向可滚动的分段控件：**窄窗里的防溢出保证**（章节库的线路筛选用它）。
-///
-/// 分段控件不换行，每一项又固定 `shrink(0)`（不固定就会被压成「一个字一行」），
-/// 于是项数一多只剩两条路 —— 溢出被裁，或者滚动。**只能是滚动**：
-/// 章节库的 6 个线路标签在 400px 窗口里比可用宽度宽，上一版没包滚动区，
-/// 最右边的「番外」被裁掉半个（用户实机截图）。这里给的是两层保险：
-/// 外层 `Tag::Scroll` + `scroll("x")`（任何宽度都只滚不裁），
-/// 以及把每一项的内边距收到 `SEGMENT_NARROW_PAD_X`（400px 下一屏正好放得下）。
-///
-/// **为什么收内边距而不是缩短标签**：「共通线 / 千岁线 / 结灯线」是一眼要分清的分类名，
-/// 缩成两个字反而难认；内边距是纯装饰，收窄不损失信息。
-pub fn scrollable_segmented(
-    items: &[(String, String, bool)],
-    enabled: bool,
-    snapshot: &Snapshot,
-) -> Node {
-    Node::new(Tag::Scroll)
-        .full()
-        .row()
-        .scroll("x")
-        .child(segmented_sized(
-            items,
-            enabled,
-            snapshot,
-            SEGMENT_NARROW_PAD_X,
-            6,
-        ))
-}
-
 /// 小型状态徽章。
 pub fn state_badge(text: &str, kind: StatusKind) -> Node {
     badge(text, kind.color(), kind.bg())
@@ -385,94 +431,125 @@ pub fn brand_mark(snapshot: &Snapshot, size: u32) -> Node {
     let Some(image) = snapshot.brand.as_deref() else {
         return orb(size);
     };
-    Node::new(Tag::Image)
-        .content(image)
-        .w(size)
-        .h(size)
-        .shrink(0.0)
-        .radius(8)
+    Node::new(Tag::Image).content(image).w(size).h(size).shrink(0.0).radius(8)
 }
 
 /// 品牌标记的兜底：品牌色方块。
 pub fn orb(size: u32) -> Node {
-    Node::new(Tag::Div)
-        .w(size)
-        .h(size)
-        .shrink(0.0)
-        .radius(size / 3)
-        .bg(ACCENT_DEEP)
+    Node::new(Tag::Div).w(size).h(size).shrink(0.0).radius(size / 3).bg(ACCENT_DEEP)
 }
 
 // ---------------------------------------------------------------- 布局骨架
 
-/// 顶栏：品牌 + 名称 + 连接状态，**一行**。
+/// 顶栏：插件图标 + 产品名 + 右侧设备名。
 ///
-/// 上一版这里是「品牌 + 标题 + 副标题 + 状态胶囊」的两行卡片，而副标题
-/// （`章节同步 · 插件 v0.8.0`）在「设置 → 关于」里本来就有一份。合成一行之后，
-/// 页面顶部让出的空间正好给内容。版本号不再在这里出现。
+/// v3 版式：**不再是卡片**，就是页面最上面的一条。旧版把它做成 `panel` 卡片，
+/// 与下面所有卡片同重，页面上找不到「起点」。现在靠留白与一条设备状态行划边界。
+///
+/// 设备名**允许收缩**（`shrink(1.0)`）：它最长、又最不重要；标题固定 `shrink(0)`。
+/// 反过来做的话，长设备名（"Xiaomi Smart Band 10 Pro"）会把标题挤出容器。
 pub fn top_bar(snapshot: &Snapshot) -> Node {
-    panel(CARD_RADIUS)
-        .pad(12)
-        .row()
-        .align("center")
-        .gap(GAP)
-        .child(brand_mark(snapshot, 28))
-        .child(
-            label("星光咖啡馆与死神之蝶", 16, TEXT_MAIN)
-                .weight(650)
-                .grow(1.0),
-        )
-        .child(connection_dot(snapshot))
-}
-
-/// 顶栏右上角的连接圆点：**只有颜色，不放状态句子**。
-///
-/// 状态句子只有一个出口（任务条的状态区），顶栏再来一颗胶囊就成了第二处播报 ——
-/// 那正是重构前「同一个状态在 4 个地方用 4 套话」的根。圆点只回答「通不通」。
-pub fn connection_dot(snapshot: &Snapshot) -> Node {
-    let color = if snapshot.device.connected && snapshot.device.alive {
+    let name = if snapshot.device.name.is_empty() {
+        if snapshot.device.connected { "手环" } else { "未连接" }.to_string()
+    } else {
+        snapshot.device.name.clone()
+    };
+    let dot = if snapshot.device.connected && snapshot.device.alive {
         OK
     } else if snapshot.device.connected {
         WARN
-    } else if !snapshot.library_error.is_empty() {
-        BAD
     } else {
-        TEXT_FAINT
+        TEXT_DIM
     };
     Node::new(Tag::Div)
-        .w(8)
-        .h(8)
-        .shrink(0.0)
-        .radius(999)
-        .bg(color)
+        .full()
+        .row()
+        .align("center")
+        .gap(10)
+        .pad_x(PAGE_PAD_X)
+        .pad_t(14)
+        .pad_b(10)
+        .child(brand_mark(snapshot, 30))
+        .child(label("星光咖啡馆与死神之蝶", 16, TEXT_MAIN).shrink(0.0))
+        .child(Node::new(Tag::Div).grow(1.0))
+        .child(
+            Node::new(Tag::Div)
+                .row()
+                .align("center")
+                .gap(6)
+                .shrink(1.0)
+                .pad_x(8)
+                .pad_y(4)
+                .radius(8)
+                .child(Node::new(Tag::Div).w(6).h(6).radius(3).bg(dot).shrink(0.0))
+                .child(label(name, TYPE_BADGE, TEXT_SUB).shrink(1.0)),
+        )
 }
 
-/// 导航条：四个页面标签，**包在横向滚动区里**，放得下时整条居中。
+/// 导航：**顶栏下方的一排标签**，当前页用一根粉色指示条 + 文字变色标出。
 ///
-/// 内边距压到 4/4：导航条的内边距与每一项的内边距是**相加**的，用默认值会让
-/// 单项装不下两个字（真机预览截图里就是「概/览、章/节」竖着写）。
-/// 每一项固定 `shrink(0)`：**放不下要显式溢出，而不是把标签压成两行**。
+/// 为什么不放底部固定栏：宿主 `ui-v3` 没有 `position: fixed` 的对应方法
+/// （只有 `relative` / `absolute`，绝对定位还要父容器有确定高度），
+/// 所以「底部常驻」在这个宿主上做不出来。挪到顶部是唯一能保证**始终可见**的位置。
 ///
-/// 外层 `Tag::Scroll` + `scroll("x")` + `justify("center")` 是**兜底**：
-/// 装得下时整条仍然居中，装不下时用户能滑到最右边那一项 ——
-/// 没有滚动区时「溢出」在真机上表现为**最后一项点不到**，用户没有任何补救手段
-/// （章节库的线路筛选也是靠同一套两层保险解决的）。
+/// 选中态用「指示条 + 颜色」而不是加粗：宿主**没有 `font-weight`**
+/// （`prop()` 白名单里没有这个键），加粗下发后毫无变化。
 pub fn nav_bar(snapshot: &Snapshot) -> Node {
+    let mut bar = Node::new(Tag::Div)
+        .full()
+        .row()
+        .gap(2)
+        .pad_x(10)
+        .pad_b(10);
+    for page in Page::ALL {
+        let on = snapshot.page == page;
+        // 徽标：待同步章节数 / 错误数。只在「有事要做」时出现。
+        let badge_text = match page {
+            Page::Push if snapshot.pending_count() > 0 => Some(snapshot.pending_count().to_string()),
+            Page::Settings if snapshot.error_count() > 0 => Some(snapshot.error_count().to_string()),
+            _ => None,
+        };
+        let mut item = Node::new(Tag::Button)
+            .column()
+            .align("center")
+            .gap(4)
+            .grow(1.0)
+            .pad_t(8)
+            .pad_b(6)
+            // 必须显式给底色 + 关掉默认样式：`BUTTON` 在宿主里有自己的外观，
+            // 不关就会变成一排凸起的方块（本地保真预览里一眼就能看到）。
+            .bg(TRANSPARENT)
+            .without_default_styles()
+            .child(
+                // 指示条：透明时不占位会跳，所以永远给 3px、只换颜色。
+                Node::new(Tag::Div).w(20).h(3).radius(2).bg(if on { ACCENT } else { TRANSPARENT }),
+            )
+            .child(label(page.label(), TYPE_BADGE, if on { ACCENT } else { TEXT_DIM }));
+        if let Some(count) = badge_text {
+            item = item.child(label(count, TYPE_BADGE, if on { ACCENT } else { WARN }));
+        }
+        bar = bar.child(
+            item.click(&page.action())
+                .press(&super::actions::press_id(&page.action())),
+        );
+    }
+    bar
+}
+
+/// 导航条：**已由 [`nav_bar`] 取代**，这里只保留原文说明以免误改。
+///
+/// 旧实现是「分段控件包在横向滚动区里」，问题是：它长得像筛选器、不像导航，
+/// 而且和推送页的线路筛选是两排几乎一样的胶囊，用户第一眼分不清哪个是切页。
+/// 现在导航是「文字 + 指示条」，筛选是「胶囊」——两套视觉语言，不会再混。
+///
+/// 下面这个函数保留给「页面数变多、顶栏放不下」的将来：那时横向滚动是唯一出路。
+/// 现在没用到，所以标了 `allow(dead_code)` —— **别因为它没被调用就删掉**，
+/// 它是页数从 5 涨到 7+ 时的现成退路。
+#[allow(dead_code)]
+pub fn nav_bar_scrollable(snapshot: &Snapshot) -> Node {
     let mut items = Vec::new();
     for page in Page::ALL {
-        let mut text = page.label().to_string();
-        match page {
-            // 徽标只在「有事要做」时出现：装好的章节不再挂一个 0。
-            Page::Push if snapshot.pending_count() > 0 => {
-                text = format!("{} {}", text, snapshot.pending_count());
-            }
-            // 日志住在设置页：有错误时在那颗 tab 上挂个数，找不到日志的人也能被指过去。
-            Page::Settings if snapshot.error_count() > 0 => {
-                text = format!("{} {}", text, snapshot.error_count());
-            }
-            _ => {}
-        }
-        items.push((text, page.action(), snapshot.page == page));
+        items.push((page.label().to_string(), page.action(), snapshot.page == page));
     }
     Node::new(Tag::Scroll)
         .full()
@@ -482,210 +559,6 @@ pub fn nav_bar(snapshot: &Snapshot) -> Node {
         .child(segmented_sized(&items, true, snapshot, 4, 4).pad(4))
 }
 
-/// 传输任务卡：**每页顶部的 hero 卡**，插在设备条之下、导航之上。
-///
-/// v2 重构把它从「外壳末尾的传输条」搬到了最顶上 —— 用户原话：
-/// 「把传输进度放在页面最下方干什么？都看不到，这明明是最重要的内容」。
-/// 传输是这只插件的头等大事，这张卡因此有三条规矩：
-///
-/// 1. **每页常驻**：切到存档/统计也看得见（`every_page_keeps_the_transfer_task`）；
-/// 2. **hero 化**：34px 大号百分比 + 12px 粗进度条，进页面第一个看到的就是它；
-/// 3. **断点必须可操作**：「继续传输」按钮就挂在这张卡上（`actions::RESUME`），
-///    不再只给一句「到推送页手动继续」的指路文案。
-///
-/// 优先级：传输中 > 断点待续 > 正在查询断点。断点查询那条管的是重连后的盲区：
-/// 手环应用已经应答、但断点回包还没回来，界面不再是空白而是「正在查询」。
-fn transfer_task(snapshot: &Snapshot) -> Option<Node> {
-    // 传输中：hero 卡。
-    //
-    // ⚠️ 「等手环确认」那一态**过期之后不算在传**：留着它会把下面那张带「继续传输」的
-    // 断点卡顶掉，用户看到的是一张 0% + 速度「—」+ 剩余「—」、而且永远不动的卡
-    // （2026-10-02 真机原话：点了继续传输不传输，速度和剩余都不显示）。过期就让它落到
-    // 断点卡/章节行上去，那里有可点的出口。
-    if let Some(transfer) = snapshot
-        .transfer
-        .as_ref()
-        .filter(|transfer| transfer.started && !transfer.stalled)
-    {
-        // `ready` = 手环已经回过 `files.ready`（握手完成、正在收分片）；没 ready 才是在等确认。
-        let marker = state_badge(
-            if !transfer.ready {
-                "等待手环确认"
-            } else if transfer.resumed {
-                "断点续传"
-            } else {
-                "传输中"
-            },
-            if transfer.shaky() {
-                StatusKind::Warn
-            } else {
-                StatusKind::Good
-            },
-        );
-        let queue = snapshot.queue.len();
-        let queue_note = if queue > 0 {
-            format!(" · 队列 {} 个资源包", queue)
-        } else {
-            String::new()
-        };
-        // 还没等到手环确认时**别摆「— · 剩余 —」**：速度与剩余都还没开始量，
-        // 两个字都显示成「—」看起来像坏了（用户原话就是这么描述的）。这里直接说在等什么。
-        let meta_line = if !transfer.ready {
-            format!("已发导入请求，正在等手环确认…{queue_note}")
-        } else if queue > 0 {
-            format!(
-                "{} · 剩余 {} · 队列 {} 个资源包",
-                transfer.speed_label(),
-                transfer.eta_label(),
-                queue
-            )
-        } else {
-            format!("{} · 剩余 {}", transfer.speed_label(), transfer.eta_label())
-        };
-        return Some(
-            transfer_card(TRANSFER_BG, TRANSFER_STROKE)
-                .child(
-                    Node::new(Tag::Div)
-                        .full()
-                        .row()
-                        .align("center")
-                        .gap(GAP_SM)
-                        .child(
-                            label(format!("{}%", transfer.percent), SIZE_HERO, ACCENT)
-                                .weight(700)
-                                .shrink(0.0),
-                        )
-                        .child(Node::new(Tag::Div).grow(1.0))
-                        .child(marker),
-                )
-                .child(label(&transfer.chapter, SIZE_BODY, TEXT_MAIN).weight(600))
-                .child(transfer_bar(transfer.percent))
-                .child(meta(&meta_line)),
-        );
-    }
-    // 断点待续：上次没传完。「继续传输」是这一版最重要的新出口 ——
-    // 断点卡片从「纯文案」变成「一个动作」，重连后不用再去推送页找那一章。
-    if let Some(resume) = snapshot.resume.as_ref() {
-        return Some(
-            transfer_card(TRANSFER_HELD_BG, TRANSFER_HELD_STROKE)
-                .child(
-                    Node::new(Tag::Div)
-                        .full()
-                        .row()
-                        .align("center")
-                        .gap(GAP_SM)
-                        .child(state_badge("上次没传完", StatusKind::Warn))
-                        .child(Node::new(Tag::Div).grow(1.0))
-                        .child(
-                            label(format!("{}%", resume.percent), SIZE_HERO, WARN)
-                                .weight(700)
-                                .shrink(0.0),
-                        ),
-                )
-                .child(label(&resume.chapter, SIZE_BODY, TEXT_MAIN).weight(600))
-                .child(held_bar(resume.percent))
-                .child(meta(&format!(
-                    "已传 {} / {} · 完成 {} 个文件 · 断点在手环上，点一下接着传",
-                    human_bytes(resume.received),
-                    human_bytes(resume.total),
-                    resume.files_done
-                )))
-                // 1.x 旧代：断点续传也一并禁用（那条断点属于旧包格式，续了也读不了），
-                // 原因由推送页的 legacy_notice 卡说，这里只负责按钮不可点。
-                .child(primary_button(
-                    "继续传输",
-                    super::actions::RESUME,
-                    !snapshot.band_game_legacy,
-                    snapshot,
-                )),
-        );
-    }
-    // 断点查询中：盲区里给一句话，别让用户对着空白猜「到底续不续」。
-    snapshot.resume_checking.then(|| {
-        nested(ROW_RADIUS)
-            .pad(10)
-            .child(label("正在查询手环上的断点…", SIZE_SMALL, TEXT_SUB))
-    })
-}
-
-/// 传输任务卡的底：自带粉调底色与亮粉描边的卡片（`panel` 的传输特化版）。
-///
-/// 刻意**不挂** `transition`：传输卡每次 chunk-ok 都整树重绘，过渡追不上。
-fn transfer_card(bg: &str, stroke: &str) -> Node {
-    Node::new(Tag::Div)
-        .full()
-        .column()
-        .gap(GAP_SM)
-        .pad(CARD_PAD)
-        .radius(CARD_RADIUS)
-        .bg(bg)
-        .border(1, stroke)
-}
-
-/// hero 进度条：比列表里的（8px）粗一档，亮端到主色的逐段插值不变。
-fn transfer_bar(percent: u32) -> Node {
-    super::node::segmented_bar_sized(
-        percent,
-        28,
-        12,
-        TRACK,
-        &[ACCENT_LIGHT.to_string(), ACCENT.to_string()],
-    )
-}
-
-/// 断点条的亮端用 WARN 黄：这条进度不是「正在发生」，是「待续」。
-fn held_bar(percent: u32) -> Node {
-    super::node::segmented_bar_sized(
-        percent,
-        28,
-        12,
-        TRACK,
-        &[WARN.to_string(), WARN.to_string()],
-    )
-}
-
-/// 顶部常驻设备条：**连接状态与主操作的唯一出口**，固定在任何页面最上方
-/// （顶栏之下、导航之上）。
-///
-/// 用户实机反馈「连接设备放在最底部看不见」，所以它搬到这里并常驻。
-/// 主操作按会话状态挑一件最要紧的事：没连 → 连接设备；连上但应用还没醒 → 重新连接；
-/// 都就绪 → 打开游戏（就绪态的主操作）。
-pub fn device_bar(snapshot: &Snapshot) -> Node {
-    let (action, text) = if snapshot.device.connected && snapshot.device.alive {
-        (super::actions::LAUNCH, "打开游戏")
-    } else if snapshot.device.connected {
-        (super::actions::CONNECT, "重新连接")
-    } else {
-        (super::actions::CONNECT, "连接设备")
-    };
-    let status = if snapshot.status.is_empty() {
-        snapshot.head_line()
-    } else {
-        snapshot.status.clone()
-    };
-    // 正在连接时把连接进度导轨也放在这条里 —— 它同样是「设备相关内容」，要常驻在最上方。
-    let mut band = panel(CARD_RADIUS).pad(10).gap(GAP_SM);
-    if snapshot.device.connected && !snapshot.device.alive {
-        band = band.child(session_steps(snapshot.stage));
-    }
-    band.child(
-        Node::new(Tag::Div)
-            .full()
-            .row()
-            .align("center")
-            .gap(GAP)
-            .child(
-                Node::new(Tag::Div)
-                    .w(6)
-                    .h(6)
-                    .shrink(0.0)
-                    .radius(999)
-                    .bg(snapshot.status_kind.color()),
-            )
-            .child(label(status, SIZE_TINY, snapshot.status_kind.color()).grow(1.0))
-            .child(primary_button(text, action, true, snapshot)),
-    )
-}
 
 /// 页面外壳：顶栏 + 设备条 + **传输任务卡（有传输/断点时）** + 导航 + 内容。
 ///
@@ -707,45 +580,209 @@ pub fn shell(snapshot: &Snapshot, content: Node) -> Node {
     let mut root = Node::new(Tag::Div)
         .full()
         .column()
-        .gap(GAP_LG)
         .pad_y(PAGE_PAD_Y)
-        .child(top_bar(snapshot))
-        .child(ghost_button("返回主界面", super::actions::BACK_TO_LANDING, true, snapshot))
-        .child(device_bar(snapshot));
-    if let Some(task) = transfer_task(snapshot) {
-        root = root.child(task);
+        .child(top_bar(snapshot));
+    root = root.child(nav_bar(snapshot));
+    root = root.child(transfer_strip(snapshot));
+    // 连接是唯一的「外部门」动作：没连上时它必须一直看得见，
+    // 而连上之后它就退位给「打开游戏」（在推送页里）。
+    if !snapshot.device.connected {
+        root = root.child(
+            Node::new(Tag::Div)
+                .full()
+                .pad_x(PAGE_PAD_X)
+                .pad_b(GAP)
+                .child(primary_button("连接手环", super::actions::CONNECT, true, snapshot)),
+        );
     }
-    root.child(nav_bar(snapshot)).child(content)
+    root.child(
+        Node::new(Tag::Div)
+            .full()
+            .column()
+            .pad_x(PAGE_PAD_X)
+            .pad_b(28)
+            .child(content),
+    )
+}
+
+/// 常驻传输条：**外壳的一部分**，切页不重建、位置不跳。
+///
+/// 旧版是页面顶部一张大卡（34px 百分比 + 12 段粗条），占了近百像素；
+/// 现在压成一条紧凑信息带 —— 传输才是这只插件的主角，但它不需要每次都喊，
+/// 只要「瞟一眼就知道传到哪」。
+///
+/// 三种状态：
+/// - 正在传：章名 + 百分比 + 细条 + 速度/剩余；
+/// - 断点待续：暖黄 + 「继续传输」按钮（用户重连后唯一的诉求）；
+/// - 都没有：一行灰字。
+fn recovery_notice() -> Node {
+    Node::new(Tag::Div)
+        .full()
+        .column()
+        .gap(GAP_SM)
+        .radius(GROUP_RADIUS)
+        .bg(TRANSFER_HELD_BG)
+        .border(1, TRANSFER_HELD_STROKE)
+        .pad(13)
+        .child(label(crate::BAND_RECOVERY_TITLE, TYPE_BODY, WARN))
+        .child(label(crate::BAND_RECOVERY_HINT, TYPE_META, TEXT_DIM))
+}
+
+fn transfer_strip_content(snapshot: &Snapshot, content: Node) -> Node {
+    if snapshot.transfer_recovery_hint {
+        wrap_strip(
+            Node::new(Tag::Div)
+                .full()
+                .column()
+                .gap(GAP_SM)
+                .child(recovery_notice())
+                .child(content),
+        )
+    } else {
+        wrap_strip(content)
+    }
+}
+
+fn transfer_strip(snapshot: &Snapshot) -> Node {
+    if let Some(transfer) = snapshot
+        .transfer
+        .as_ref()
+        .filter(|transfer| transfer.started && !transfer.stalled)
+    {
+        let shaky = transfer.shaky();
+        let color = if shaky { WARN } else { ACCENT };
+        let mut card = Node::new(Tag::Div)
+            .full()
+            .column()
+            .gap(GAP_SM)
+            .radius(GROUP_RADIUS)
+            .bg(if shaky { TRANSFER_HELD_BG } else { TRANSFER_BG })
+            .border(1, if shaky { TRANSFER_HELD_STROKE } else { TRANSFER_STROKE })
+            .pad(13)
+            .child(
+                Node::new(Tag::Div)
+                    .full()
+                    .row()
+                    .align("center")
+                    .gap(GAP_SM)
+                    .child(row_title(&transfer.chapter).grow(1.0).shrink(1.0))
+                    .child(label(format!("{}%", transfer.percent), TYPE_TITLE, color).shrink(0.0)),
+            )
+            .child(progress_bar(transfer.percent, 28, 6, color));
+        let detail = if transfer.ready {
+            format!("{} · 剩余 {}", transfer.speed_label(), transfer.eta_label())
+        } else {
+            "已发导入请求，正在等手环确认…".to_string()
+        };
+        card = card.child(
+            Node::new(Tag::Div)
+                .full()
+                .row()
+                .gap(GAP_SM)
+                .child(label(detail, TYPE_META, TEXT_DIM).grow(1.0))
+                .child(label(chunk_label(snapshot.chunk_bytes), TYPE_META, TEXT_DIM).shrink(0.0)),
+        );
+        return transfer_strip_content(snapshot, card);
+    } else if let Some(resume) = snapshot.resume.as_ref() {
+        let card = Node::new(Tag::Div)
+            .full()
+            .column()
+            .gap(GAP_SM)
+            .radius(GROUP_RADIUS)
+            .bg(TRANSFER_HELD_BG)
+            .border(1, TRANSFER_HELD_STROKE)
+            .pad(13)
+            .child(
+                Node::new(Tag::Div)
+                    .full()
+                    .row()
+                    .align("center")
+                    .gap(GAP_SM)
+                    .child(state_badge("上次没传完", StatusKind::Warn))
+                    .child(Node::new(Tag::Div).grow(1.0))
+                    .child(label(format!("{}%", resume.percent), TYPE_TITLE, WARN).shrink(0.0)),
+            )
+            .child(row_title(&resume.chapter))
+            .child(progress_bar(resume.percent, 28, 6, WARN))
+            .child(primary_button("继续传输", super::actions::RESUME, !snapshot.band_game_legacy, snapshot));
+        return transfer_strip_content(snapshot, card);
+    } else if snapshot.resume_checking {
+        return transfer_strip_content(snapshot,
+            Node::new(Tag::Div)
+                .full()
+                .radius(ROW_RADIUS)
+                .bg(SURFACE)
+                .pad(11)
+                .child(label("正在查询手环上的断点…", TYPE_META, TEXT_DIM)),
+        );
+    } else {
+        if snapshot.transfer_recovery_hint {
+            return transfer_strip_content(
+                snapshot,
+                Node::new(Tag::Div)
+                    .full()
+                    .row()
+                    .align("center")
+                    .gap(GAP_SM)
+                    .child(idle_strip_text(snapshot)),
+            );
+        }
+        // 空闲：一行灰字。**不用卡片**——没有内容的时候，卡片就是一块噪音。
+        return Node::new(Tag::Div)
+            .full()
+            .pad_x(PAGE_PAD_X)
+            .pad_t(2)
+            .pad_b(GAP_SM)
+            .child(
+                Node::new(Tag::Div)
+                    .full()
+                    .row()
+                    .align("center")
+                    .gap(GAP_SM)
+                    .child(Node::new(Tag::Div).w(14).h(2).radius(1).bg(TEXT_FAINT).shrink(0.0))
+                    .child(idle_strip_text(snapshot)),
+            );
+    }
+}
+
+/// 空闲态那一句话：说清「现在能不能做事」。
+fn idle_strip_text(snapshot: &Snapshot) -> Node {
+    let text = if !snapshot.device.connected {
+        "手环未连接"
+    } else if !snapshot.device.alive {
+        "手环已连接，等待《星光咖啡馆与死神之蝶》回应"
+    } else {
+        "手环已连接，没有传输任务"
+    };
+    label(text, TYPE_META, TEXT_DIM).grow(1.0).shrink(1.0)
+}
+
+fn wrap_strip(node: Node) -> Node {
+    Node::new(Tag::Div).full().pad_x(PAGE_PAD_X).pad_t(4).pad_b(GAP).child(node)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 层次只靠实色深浅：一级面板有描边，二级块**没有**描边（盒子套盒子会让页面显脏）。
-    /// 两者都不许出现模糊与渐变（用户要求删掉玻璃质感，且宿主本来就渲染不出来）。
+    /// 成组列表只有一层实色面，**不描边、不模糊、不渐变**。
+    ///
+    /// 旧版有「一级面板 + 二级块」两层（描边 vs 不描边），v3 收敛成一种容器：
+    /// 宿主没有阴影、没有渐变，两层实色叠在一起反而看不清哪层是分组。
+    /// 组的层次改由**组与组之间的留白**表达。
     #[test]
-    fn surfaces_are_flat_and_the_inner_one_has_no_stroke() {
-        let card = panel(CARD_RADIUS);
-        assert!(
-            card.has("bg"),
-            "面板必须有实色底（`bg()` 是真机唯一生效的填色手段）"
-        );
-        assert!(
-            card.has("border"),
-            "一级面板要有极淡描边，才能在彩色壁纸上划出边界"
-        );
+    fn grouped_list_is_one_flat_surface() {
+        let card = group();
+        assert!(card.has("bg"), "组必须有实色底（`bg()` 是真机唯一生效的填色手段）");
+        assert!(!card.has("border"), "组不描边：层次靠底色与留白，不靠线");
         assert!(!card.has("backdrop"), "不要再下发背景模糊");
         assert!(!card.has("background"), "不要再下发渐变");
-        assert!(
-            !card.has("shadow") && !card.has("inset"),
-            "阴影在真机上是空操作，不要再下发"
-        );
+        assert!(!card.has("shadow") && !card.has("inset"), "阴影在真机上是空操作，不要再下发");
 
-        let inner = nested(ROW_RADIUS);
-        assert!(inner.has("bg"), "二级块要有比一级面板亮一点的实色底");
-        assert!(!inner.has("border"), "二级块不描边：层次由底色深浅表达");
-        assert!(!inner.has("backdrop") && !inner.has("background"));
+        // 行内不带自己的底色：整组是同一块面，行只负责排版。
+        let row = group_row(label("x", TYPE_BODY, TEXT_MAIN));
+        assert!(!row.has("bg"), "行不自己铺底色，否则组里会出现一条条色带");
+        assert!(!row.has("radius"), "行不需要圆角：圆角属于组");
     }
 
     /// 页面外壳：**通透**的一片，四段内容，没有壁纸层、没有模糊、没有渐变。
@@ -759,137 +796,95 @@ mod tests {
         let content = Node::new(Tag::Div).full().prop("marker", "content");
         let root = shell(&snapshot, content);
 
-        assert!(
-            !root.has("bg"),
-            "页面外壳不许自绘底色：要透出宿主自己的背景"
-        );
+        assert!(!root.has("bg"), "页面外壳不许自绘底色：要透出宿主自己的背景");
         assert!(!root.has("background"), "不要渐变");
         assert!(!root.has("backdrop"), "不要模糊");
-        assert!(
-            root.find(|node| node.tag == Tag::Image).is_empty(),
-            "没有品牌图标时不该出现图片层"
-        );
+        assert!(root.find(|node| node.tag == Tag::Image).is_empty(), "没有品牌图标时不该出现图片层");
 
-        assert_eq!(
-            root.get("pl"),
-            None,
-            "不该再下发左内边距（宿主自带左右安全区）"
-        );
-        assert_eq!(
-            root.get("pr"),
-            None,
-            "不该再下发右内边距（宿主自带左右安全区）"
-        );
+        assert_eq!(root.get("pl"), None, "不该再下发左内边距（宿主自带左右安全区）");
+        assert_eq!(root.get("pr"), None, "不该再下发右内边距（宿主自带左右安全区）");
         assert_eq!(root.get("padding"), None, "四边内边距已拆成上下两档");
         assert_eq!(root.get("pt"), Some("18"), "上下内边距保留：18");
         assert_eq!(root.get("pb"), Some("18"), "上下内边距保留：18");
 
-        assert!(
-            !root.has("transform"),
-            "外壳不许再有切页偏移（两帧 + transition 已移除）"
-        );
+        assert!(!root.has("transform"), "外壳不许再有切页偏移（两帧 + transition 已移除）");
         assert!(!root.has("transition"), "外壳不许再挂切页过渡");
         assert!(!root.has("opacity"), "外壳不许再切成半透明");
 
-        // 顶栏、返回入口、设备条、导航与内容。
-        assert_eq!(root.children.len(), 5);
-        assert_eq!(root.children[1].get("on.click"), Some(super::super::actions::BACK_TO_LANDING));
+        // 引导页（默认形态）的外壳：顶栏 + 传输条 + 连接条（未连接时）+ 内容容器。
+        // **没有导航** —— 引导页只有一屏，没有页面可切。
+        assert_eq!(root.children.len(), 4);
+        // 内容包在带左右边距的容器里，所以查整棵树而不是直接子节点。
         assert_eq!(
-            root.children[4].get("marker"),
-            Some("content"),
-            "内容必须是外壳的直接子节点"
+            root.find(|node| node.get("marker") == Some("content")).len(),
+            1,
+            "内容必须在树里"
         );
-        // 设备条必须排在导航之前（常驻在页面最上方）。
+        // 导航不该出现在引导页里。
         assert!(
-            root.children[2].texts().contains(&"连接设备"),
-            "设备条要在导航之上"
+            !root.children[1].texts().contains(&"推送"),
+            "引导页没有页面导航：{:?}",
+            root.children[1].texts()
         );
     }
 
     /// 顶栏压成一行：品牌方块 + 名称 + 状态胶囊，**不再有版本副标题**。
     #[test]
     fn top_bar_is_one_compact_row() {
-        let bar = top_bar(&Snapshot::default());
-        let blocks =
-            bar.find(|node| node.get("bg") == Some(ACCENT_DEEP) && node.get("radius") == Some("9"));
-        assert_eq!(
-            blocks.len(),
-            1,
-            "顶栏应该恰好一个品牌色方块（28/3 = 9 圆角）"
-        );
-        assert_eq!(bar.children.len(), 3, "顶栏就三块：品牌、名称、状态");
-        // 没有图片元素（拿不到图标时回落到品牌色块）。
-        assert!(bar.find(|node| node.tag == Tag::Image).is_empty());
-        // 版本号不在这里出现（它住在「设置 → 关于」）。
-        assert!(
-            !bar.texts().iter().any(|text| text.contains("插件 v")),
-            "{:?}",
-            bar.texts()
-        );
-    }
-
-    /// 设备条是**唯一的状态出口**，而且常驻在页面最上方（顶栏之下、导航之上）。
-    #[test]
-    fn device_bar_is_the_single_status_outlet_and_sits_above_the_nav() {
         let mut snapshot = Snapshot::default();
-        snapshot.status = "已连接手环".into();
-        let bar = device_bar(&snapshot);
+        snapshot.version = "3.0.0".into();
+        snapshot.device.name = "Xiaomi Smart Band 10 Pro".into();
+        snapshot.device.connected = true;
+        let bar = top_bar(&snapshot);
+        // 拿不到图标时回落成品牌色方块（30/3 = 10 圆角）。
+        let blocks = bar.find(|node| node.get("bg") == Some(ACCENT_DEEP) && node.get("radius") == Some("10"));
+        assert_eq!(blocks.len(), 1, "顶栏应该恰好一个品牌色方块");
+        // 没有图片元素（`brand` 为空）。
+        assert!(bar.find(|node| node.tag == Tag::Image).is_empty());
         let texts = bar.texts();
-        assert_eq!(
-            texts.iter().filter(|text| **text == "已连接手环").count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(
-            texts.contains(&"连接设备"),
-            "没连手环时主操作是连接设备：{texts:?}"
-        );
+        assert!(texts.contains(&"星光咖啡馆与死神之蝶"), "顶栏要有产品名：{texts:?}");
+        assert!(texts.contains(&"Xiaomi Smart Band 10 Pro"), "顶栏要有设备名：{texts:?}");
+        // 设备名是唯一允许收缩的一项（它最长、又最不重要）。
+        let name = bar
+            .find(|node| node.text.as_deref() == Some("Xiaomi Smart Band 10 Pro"))
+            .pop()
+            .expect("设备名节点");
+        assert_eq!(name.get("shrink"), Some("1"), "设备名允许被压缩，不能挤掉标题");
     }
 
-    /// 传输中：顶部传输任务卡（资源包 + 大号百分比）与设备条同时存在，
-    /// 而且**任务卡在导航之上** —— 这是 v2 重构的核心诉求：
-    /// 「传输进度放在页面最下方干什么？都看不到」。
-    #[test]
-    fn transfer_task_sits_above_the_nav_and_persists_with_device_bar() {
-        let snapshot = crate::demo();
-        let root = shell(&snapshot, Node::new(Tag::Div));
-        let texts = root.texts();
-        assert!(
-            texts.iter().any(|text| *text == "33%"),
-            "传输卡要显示百分比：{texts:?}"
-        );
-        assert!(texts.contains(&"补全资源包"), "任务卡要显示资源包：{texts:?}");
-        assert!(
-            texts.iter().any(|text| text.contains("正在等手环确认")),
-            "任务卡要显示等待状态：{texts:?}"
-        );
-        assert!(
-            texts.contains(&"打开游戏"),
-            "设备条与传输卡要同时存在：{texts:?}"
-        );
-
-        let nav_index = root
-            .children
-            .iter()
-            .position(|child| child.tag == Tag::Scroll)
-            .expect("导航条是外壳直接子节点");
-        let task_index = root
-            .children
-            .iter()
-            .position(|child| child.get("bg") == Some(TRANSFER_BG))
-            .expect("传输中的外壳里要有传输任务卡");
-        assert!(
-            task_index < nav_index,
-            "传输任务卡必须排在导航之前（页面顶部），不能沉底"
-        );
-    }
-
-    /// 「传输显示常驻」的可测定义：传输中，**每一页**的外壳都渲染同一张传输任务卡，
-    /// 且每页都排在导航之上。
+    /// 没连手环时，「连接手环」按钮必须一直看得见（外壳常驻，不在某一页里）。
     ///
-    /// 这条守的是用户的原始要求「传输时那个传输显示要常驻」：进度不能只在某一页出现。
+    /// 旧版把它放在推送页内部的设备卡里，用户切到存档/统计就找不到连接入口了。
     #[test]
-    fn every_page_keeps_the_transfer_task_above_the_nav() {
+    fn connect_button_lives_in_the_shell_when_disconnected() {
+        let root = shell(&Snapshot::default(), Node::new(Tag::Div));
+        let texts = root.texts();
+        assert!(texts.contains(&"连接手环"), "外壳里要有连接入口：{texts:?}");
+        let buttons = root.find(|node| node.get("on.click") == Some(super::super::actions::CONNECT));
+        assert_eq!(buttons.len(), 1, "连接按钮恰好一个");
+    }
+
+    /// 连上之后连接按钮退场，不再占着首屏。
+    #[test]
+    fn connected_shell_drops_the_connect_button() {
+        let mut snapshot = Snapshot::default();
+        snapshot.device.connected = true;
+        snapshot.device.alive = true;
+        snapshot.device.name = "Xiaomi Smart Band 10 Pro".into();
+        let root = shell(&snapshot, Node::new(Tag::Div));
+        assert!(
+            root.find(|node| node.get("on.click") == Some(super::super::actions::CONNECT)).is_empty(),
+            "已经连上就不该再给连接按钮"
+        );
+        assert!(root.texts().contains(&"Xiaomi Smart Band 10 Pro"), "顶栏要有设备名");
+    }
+
+    /// 传输中：进度常驻在外壳里，**每一页都看得见**（用户要求「传输显示要常驻」）。
+    ///
+    /// 传输条的位置是「顶栏 → 导航 → 传输条 → 内容」，所以它在**内容之上**，
+    /// 切页不会把它推出屏幕。
+    #[test]
+    fn every_page_keeps_the_transfer_strip_above_the_content() {
         let mut snapshot = crate::demo();
         for page in Page::ALL {
             snapshot.page = page;
@@ -897,104 +892,61 @@ mod tests {
             let texts = tree.texts();
             assert!(
                 texts.iter().any(|text| *text == "33%"),
-                "{page:?} 页丢了常驻传输卡：{texts:?}"
+                "{page:?} 页丢了常驻传输进度：{texts:?}"
             );
-            let nav_index = tree
-                .children
-                .iter()
-                .position(|child| child.tag == Tag::Scroll)
-                .expect("导航条是外壳直接子节点");
-            let task_index = tree
-                .children
-                .iter()
-                .position(|child| child.get("bg") == Some(TRANSFER_BG))
-                .unwrap_or_else(|| panic!("{page:?} 页找不到传输任务卡"));
-            assert!(task_index < nav_index, "{page:?} 页的传输卡要在导航之上");
         }
     }
 
-    /// 断点待续态：卡片上必须有可点的「继续传输」按钮，动作 id 是 `resume`。
+    /// 没有传输、没有断点、不在查询：外壳里**不出现传输卡**，只留一行灰字。
     ///
-    /// 这条守的是用户的第二个原话诉求：「我重新连接手表后没有继续按钮啊！」——
-    /// 旧版断点卡片只有一句「到推送页手动继续」的指路文案，没有任何动作。
+    /// 空闲时给卡片就是一块噪音 —— 旧版每页顶部都挂着一条「没有传输任务」的卡片。
     #[test]
-    fn resume_card_carries_a_working_continue_button() {
-        let mut snapshot = Snapshot::default();
-        snapshot.resume = Some(crate::snapshot::ResumeView {
-            pack_id: "p4".into(),
-            chapter: "结灯线1·序章".into(),
-            percent: 62,
-            received: 620,
-            total: 1_000,
-            files_done: 17,
-            resume_from: 28,
-        });
-        let root = shell(&snapshot, Node::new(Tag::Div));
-        let texts = root.texts();
-        assert!(
-            texts.contains(&"继续传输"),
-            "断点卡上要有「继续传输」按钮：{texts:?}"
-        );
-        assert!(texts.contains(&"62%"), "断点卡要显示已传百分比：{texts:?}");
-        let buttons = root.find(|node| node.get("on.click") == Some(super::super::actions::RESUME));
-        assert_eq!(buttons.len(), 1, "「继续传输」按钮恰好一个：{buttons:?}");
-        // 断点态用暖黄警示底，与传输中的粉卡区分开。
-        assert!(
-            root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG))
-                .len()
-                == 1,
-            "断点卡要用警示配色"
-        );
-    }
-
-    /// 重连后的断点查询盲区：应用已就绪、断点回包未到时，要有一句「正在查询」，
-    /// 不能什么都不显示。
-    #[test]
-    fn resume_checking_shows_its_own_hint_instead_of_nothing() {
-        let mut snapshot = Snapshot::default();
-        snapshot.resume_checking = true;
-        let root = shell(&snapshot, Node::new(Tag::Div));
-        let texts = root.texts();
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("正在查询手环上的断点")),
-            "查询盲区里要有提示：{texts:?}"
-        );
-
-        // 回包到了（resume 有值）就换正式的断点卡，查询提示退场。
-        snapshot.resume = Some(crate::snapshot::ResumeView {
-            pack_id: "p4".into(),
-            chapter: "结灯线1·序章".into(),
-            percent: 62,
-            received: 620,
-            total: 1_000,
-            files_done: 17,
-            resume_from: 28,
-        });
-        snapshot.resume_checking = true;
-        let root = shell(&snapshot, Node::new(Tag::Div));
-        let texts = root.texts();
-        assert!(
-            !texts.iter().any(|text| text.contains("正在查询")),
-            "断点卡出现后查询提示要退场"
-        );
-        assert!(texts.contains(&"继续传输"));
-    }
-
-    /// 没有传输、没有断点、不在查询：外壳里不出现传输卡。
-    #[test]
-    fn idle_shell_has_no_transfer_card() {
+    fn idle_shell_shows_a_plain_line_instead_of_a_card() {
         let root = shell(&Snapshot::default(), Node::new(Tag::Div));
-        assert!(
-            root.find(|node| node.get("bg") == Some(TRANSFER_BG))
-                .is_empty()
+        assert!(root.find(|node| node.get("bg") == Some(TRANSFER_BG)).is_empty());
+        assert!(root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG)).is_empty());
+        assert!(root.texts().contains(&"手环未连接"), "空闲态要给一句话：{:?}", root.texts());
+    }
+
+    #[test]
+    fn transfer_recovery_hint_explains_manual_reconnect() {
+        let mut snapshot = Snapshot::default();
+        snapshot.transfer_recovery_hint = true;
+        let root = shell(&snapshot, Node::new(Tag::Div));
+        let texts = root.texts();
+        assert!(texts.contains(&crate::BAND_RECOVERY_TITLE));
+        assert!(texts.contains(&crate::BAND_RECOVERY_HINT));
+    }
+
+    #[test]
+    fn transfer_recovery_hint_does_not_hide_automatic_resume_progress() {
+        let mut snapshot = crate::demo();
+        snapshot.transfer_recovery_hint = true;
+        let root = shell(&snapshot, Node::new(Tag::Div));
+        let texts = root.texts();
+        assert!(texts.contains(&crate::BAND_RECOVERY_TITLE));
+        assert!(texts.contains(&"33%"), "恢复提示不能遮住自动续传进度：{texts:?}");
+    }
+
+    #[test]
+    fn transfer_recovery_hint_does_not_hide_the_manual_resume_action() {
+        let mut snapshot = Snapshot::default();
+        snapshot.transfer_recovery_hint = true;
+        snapshot.resume = Some(crate::ResumeView {
+            pack_id: "common".into(),
+            chapter: "共通线".into(),
+            percent: 25,
+            received: 1024,
+            total: 4096,
+            files_done: 1,
+            resume_from: 4,
+        });
+        let root = shell(&snapshot, Node::new(Tag::Div));
+        assert_eq!(
+            root.find(|node| node.get("on.click") == Some(super::super::actions::RESUME)).len(),
+            1,
+            "恢复提示不能遮住断点续传按钮"
         );
-        assert!(
-            root.find(|node| node.get("bg") == Some(TRANSFER_HELD_BG))
-                .is_empty()
-        );
-        assert_eq!(root.children.len(), 5, "顶栏 + 面板入口 + 设备条 + 导航 + 内容");
     }
 
     #[test]
@@ -1033,21 +985,9 @@ mod tests {
         let idle = primary_button("连接设备", "connect", true, &Snapshot::default());
 
         assert_eq!(idle.get("bg"), Some(BUTTON_PRIMARY));
-        assert_eq!(
-            pressed.get("bg"),
-            Some(BUTTON_PRIMARY_PRESSED),
-            "按下时底色要换成按下档"
-        );
-        assert_eq!(
-            pressed.get("fg"),
-            idle.get("fg"),
-            "按下只换底色，文字色不动"
-        );
-        assert_eq!(
-            pressed.get("on.press"),
-            Some("press:connect"),
-            "按下事件要挂在 PointerDown 上"
-        );
+        assert_eq!(pressed.get("bg"), Some(BUTTON_PRIMARY_PRESSED), "按下时底色要换成按下档");
+        assert_eq!(pressed.get("fg"), idle.get("fg"), "按下只换底色，文字色不动");
+        assert_eq!(pressed.get("on.press"), Some("press:connect"), "按下事件要挂在 PointerDown 上");
         assert!(!pressed.has("transform"));
         assert!(!pressed.has("transition"));
         assert!(pressed.children.is_empty());
@@ -1058,35 +998,16 @@ mod tests {
     fn every_button_kind_is_a_plain_filled_button() {
         let snapshot = Snapshot::default();
         let kinds = [
-            (
-                "primary",
-                primary_button("同步", "sync-all", true, &snapshot),
-                BUTTON_PRIMARY,
-            ),
-            (
-                "chip",
-                accent_chip("同步", "sync:1", true, &snapshot),
-                BUTTON_PRIMARY,
-            ),
-            (
-                "ghost",
-                ghost_button("刷新", "refresh-list", true, &snapshot),
-                BUTTON_GHOST,
-            ),
-            (
-                "danger",
-                danger_button("删除", "delete:x", true, &snapshot),
-                BUTTON_DANGER,
-            ),
+            ("primary", primary_button("同步", "sync-all", true, &snapshot), BUTTON_PRIMARY),
+            ("chip", accent_chip("同步", "sync:1", true, &snapshot), BUTTON_PRIMARY),
+            ("ghost", ghost_button("刷新", "refresh-list", true, &snapshot), BUTTON_GHOST),
+            ("danger", danger_button("删除", "delete:x", true, &snapshot), BUTTON_DANGER),
         ];
         for (name, node, fill) in kinds {
             assert_eq!(node.get("bg"), Some(fill), "{name} 要有实色底");
             assert!(!node.has("backdrop"), "{name} 不该有背景模糊");
             assert!(!node.has("background"), "{name} 不该有渐变");
-            assert!(
-                !node.has("border"),
-                "{name} 不需要亮边，实色底已经看得出边界"
-            );
+            assert!(!node.has("border"), "{name} 不需要亮边，实色底已经看得出边界");
             assert!(!node.has("shadow"), "{name} 不该有外投影");
             assert!(node.children.is_empty(), "{name} 内部不该有子元素");
         }
@@ -1094,17 +1015,10 @@ mod tests {
         // 纯文字按钮是唯一的例外：静止时不填色，按下才给一点底色作为反馈。
         let quiet = quiet_button("取消", "cancel-delete", true, &snapshot);
         assert_eq!(quiet.get("bg"), Some(TRANSPARENT));
-        assert_eq!(
-            quiet.get("fg"),
-            Some(TEXT_SUB),
-            "行内中性按钮静止时是一行普通亮度的字"
-        );
+        assert_eq!(quiet.get("fg"), Some(TEXT_SUB), "行内中性按钮静止时是一行普通亮度的字");
         let mut hot = Snapshot::default();
         hot.pressed = Some("cancel-delete".into());
-        assert_eq!(
-            quiet_button("取消", "cancel-delete", true, &hot).get("bg"),
-            Some(BUTTON_GHOST_PRESSED)
-        );
+        assert_eq!(quiet_button("取消", "cancel-delete", true, &hot).get("bg"), Some(BUTTON_GHOST_PRESSED));
     }
 
     /// 禁用的按钮既不挂点击也不挂按下，避免「看起来能点」。
@@ -1146,49 +1060,23 @@ mod tests {
     #[test]
     fn selected_segment_is_a_single_flat_fill() {
         let snapshot = Snapshot::default();
-        let bar = segmented(
-            &[
-                ("全部".into(), "line:*".into(), true),
-                ("玲线".into(), "line:玲线".into(), false),
-            ],
-            true,
-            &snapshot,
-        );
+        let bar = segmented(&[("全部".into(), "line:*".into(), true), ("玲线".into(), "line:玲线".into(), false)], true, &snapshot);
         let active = &bar.children[0];
-        assert_eq!(
-            active.get("bg"),
-            Some(SURFACE_STRONG),
-            "选中态就是一块更亮的实色"
-        );
+        assert_eq!(active.get("bg"), Some(ACCENT_DEEP), "选中态是品牌粉实色");
+        assert_eq!(active.get("fg"), Some(BUTTON_PRIMARY_TEXT), "选中态文字用白字");
         assert!(!active.has("background"), "不许再下发渐变");
-        assert!(
-            !active.has("inset") && !active.has("shadow"),
-            "不许再下发内高光/外投影"
-        );
+        assert!(!active.has("inset") && !active.has("shadow"), "不许再下发内高光/外投影");
     }
 
     #[test]
     fn progress_bar_marks_by_percent_and_keeps_segment_count() {
-        let bar = transfer_bar(50);
+        let bar = progress_bar(50, 28, 6, ACCENT);
         assert_eq!(bar.children.len(), 28);
-        let filled = bar
-            .children
-            .iter()
-            .filter(|child| child.get("bg") != Some(TRACK))
-            .count();
+        let filled = bar.children.iter().filter(|child| child.get("bg") != Some(TRACK)).count();
         assert_eq!(filled, 14);
-        // 每段都靠 flex-grow 撑满，不依赖百分比宽度。
-        assert!(
-            bar.children
-                .iter()
-                .all(|child| child.get("grow") == Some("1"))
-        );
-        // hero 条是 12px 粗。
-        assert!(
-            bar.children
-                .iter()
-                .all(|child| child.get("h") == Some("12"))
-        );
+        // 每段都靠 flex-grow 撑满，不依赖百分比宽度（宿主 width 只收像素）。
+        assert!(bar.children.iter().all(|child| child.get("grow") == Some("1")));
+        assert!(bar.children.iter().all(|child| child.get("h") == Some("6")));
     }
 
     #[test]
@@ -1199,20 +1087,38 @@ mod tests {
         assert_eq!(buttons.len(), Page::ALL.len());
     }
 
-    /// 导航条必须包在**横向滚动区**里：七个两字标签在 400px 窗口里已经很满，
-    /// 不包滚动区就只能被裁掉，用户点不到最后一项。
+    /// 导航的选中态**不能靠字重**：宿主没有 `font-weight`，加粗下发后毫无变化。
+    ///
+    /// 所以选中态必须同时有「颜色变化」和「指示条」两条视觉线索，
+    /// 否则用户在真机上分不出自己在哪一页。
     #[test]
-    fn nav_bar_scrolls_so_the_last_page_is_reachable() {
-        let nav = nav_bar(&Snapshot::default());
-        assert_eq!(nav.tag, Tag::Scroll, "导航条外层要是滚动容器");
-        assert_eq!(nav.get("scroll"), Some("x"), "要能横向滚动");
-        for button in nav.find(|node| node.tag == Tag::Button) {
-            assert_eq!(button.get("shrink"), Some("0"), "导航项不能被 flex 压窄");
+    fn nav_marks_the_current_page_without_font_weight() {
+        let mut snapshot = Snapshot::default();
+        snapshot.page = Page::Stats;
+        let nav = nav_bar(&snapshot);
+        for node in nav.find(|node| node.has("weight")) {
+            panic!("导航不该依赖字重（宿主不认）：{:?}", node.texts());
         }
-        assert_eq!(
-            nav.find(|node| node.tag == Tag::Button).len(),
-            Page::ALL.len()
+        // 恰好一根粉色指示条，且落在当前页那一项里。
+        let bars = nav.find(|node| node.get("bg") == Some(ACCENT) && node.get("h") == Some("3"));
+        assert_eq!(bars.len(), 1, "当前页要有一根粉色指示条");
+        // 当前页文字也是粉色。
+        let accent_texts = nav.find(|node| node.get("fg") == Some(ACCENT));
+        assert!(
+            accent_texts.iter().any(|node| node.text.as_deref() == Some("统计")),
+            "当前页文字要用强调色"
         );
+    }
+
+    /// 四项导航等分一行：每一项都 `grow(1)`，不需要横向滚动。
+    #[test]
+    fn nav_items_share_the_row_equally() {
+        let nav = nav_bar(&Snapshot::default());
+        let buttons = nav.find(|node| node.tag == Tag::Button);
+        assert_eq!(buttons.len(), Page::ALL.len());
+        for button in buttons {
+            assert_eq!(button.get("grow"), Some("1"), "导航项要等分整行");
+        }
     }
 
     /// 导航徽标只在**有事要做**时出现：没装的章节数 > 0 才挂数字。
@@ -1225,7 +1131,6 @@ mod tests {
             title: "共通线1·归乡".into(),
             minutes: 54,
             bytes: 735_837,
-            files: 21,
             scenes: 41,
             dialogues: 1066,
             installed: true,
@@ -1237,21 +1142,66 @@ mod tests {
         assert!(!texts.contains("设置 0"), "没有错误时不该挂一个 0：{texts}");
 
         snapshot.log_errors = 2;
-        assert!(
-            nav_bar(&snapshot)
-                .texts()
-                .iter()
-                .any(|text| *text == "设置 2")
-        );
+        // 徽标现在单独占一行（导航项是纵向排列的），所以断言「有个 2」而不是「设置 2」。
+        let badges = nav_bar(&snapshot).texts().join(" | ");
+        assert!(badges.contains("2"), "有错误时设置页要挂数：{badges}");
+    }
+
+    /// 长列表必须包一层 `Scroll` + `scroll("y")` + `maxh`。
+    ///
+    /// 这条守的是**真机可达性**：宿主 `ui-v3` 的元素树是否随窗口纵向滚动，
+    /// 仓库里没有任何实证（`ui-v3-proto/README.md` 明写 `SCROLL-AREA` 能力尚无截图）。
+    /// 而 `scroll("y")` + `maxh` 是**旧版真机验证过**的写法。
+    /// 若赌「整页会滚」而赌错，章节列表和存档列表到底部滚不动 —— 核心功能不可达。
+    #[test]
+    fn scroll_list_wraps_long_lists_in_a_verified_scroller() {
+        let wrapped = scroll_list(group(), 400);
+        assert_eq!(wrapped.tag, Tag::Scroll, "长列表外层必须是滚动容器");
+        assert_eq!(wrapped.get("scroll"), Some("y"), "要能纵向滚动");
+        assert_eq!(wrapped.get("maxh"), Some("400"), "要有高度上限，否则滚动区不成立");
+        assert_eq!(wrapped.children.len(), 1, "滚动区里就一个列表");
+        assert_eq!(wrapped.children[0].tag, Tag::Div);
+    }
+
+    /// 组标题必须是**容器**，不能是一行文字。
+    ///
+    /// 所有页面都写 `group_heading("明细").child(列表)`。如果它返回 `P`，
+    /// `.child()` 会把整个列表塞进文字节点里 —— 真机上标题被挤成竖排、
+    /// 内容全糊在标题右侧。这条用例钉死「标题后面挂得下东西」。
+    #[test]
+    fn group_heading_is_a_container_so_children_land_below_it() {
+        let heading = group_heading("明细");
+        assert_eq!(heading.tag, Tag::Div, "组标题要能挂子节点");
+        assert_eq!(heading.get("flex"), Some("column"), "子节点要排在标题下面，不是右边");
+
+        let with_action = group_heading_with("手环上的存档", meta("3/20"));
+        assert_eq!(with_action.tag, Tag::Div);
+        assert_eq!(with_action.get("flex"), Some("column"));
+        // 第一行才是「标题 + 右侧动作」那一行。
+        let head = &with_action.children[0];
+        assert_eq!(head.get("flex"), Some("row"), "标题行是横排");
+        assert_eq!(head.children.len(), 2);
+        // 挂上列表后，列表必须是**标题节点的兄弟**（在下面），而不是标题行的一部分。
+        let block = group_heading_with("x", meta("y")).child(group());
+        assert_eq!(block.children.len(), 2);
+        assert_eq!(block.children[1].tag, Tag::Div);
     }
 
     /// 区块标签用次文色：一个卡片里不许有两个都在喊「看我」的标题。
     #[test]
-    fn group_label_uses_the_secondary_text_color() {
-        let card = section("章节列表", Some("15 章".into()));
-        let label = card.children[0].children[0].clone();
-        assert_eq!(label.get("fg"), Some(TEXT_SUB), "区块标签用次文色");
-        assert_eq!(label.get("size"), Some("12"));
+    fn group_heading_uses_the_meta_size_and_dim_color() {
+        let heading = group_heading("章节列表");
+        let text = heading
+            .find(|node| node.text.as_deref() == Some("章节列表"))
+            .pop()
+            .expect("标题文字");
+        assert_eq!(text.get("fg"), Some(TEXT_DIM), "组标题用弱文色：它是标签，不是内容");
+        assert_eq!(text.get("size"), Some(TYPE_META.to_string().as_str()), "组标题用小字");
+
+        // 右侧动作行：标题 + 动作都在，动作不收缩。
+        let with_action = group_heading_with("手环上的存档", meta("3/20"));
+        let head = &with_action.children[0];
+        assert_eq!(head.children.len(), 2, "标题行 = 标题 + 右侧动作");
     }
 }
 
@@ -1260,6 +1210,12 @@ mod tests {
 /// 把它做成**显式阶段**而不是一句状态行，是因为旧实现把「通道通了」当成「数据就绪了」
 /// —— `request_pack_list` 只挂在「还没活」那条分支上，`hello-ok` 一到就再也发不出去，
 /// 章节列表永远拿不到。拆成阶段之后，「已握手」和「已拿到章节列表」再也没法混为一谈。
+///
+/// ⚠️ v3 起**渲染路径不再用它**：连接进度改由外壳的传输条 + 顶栏状态点承担，
+/// 页面里不再画那条七段进度条（它一屏占掉一整行，而用户真正要看的是「能不能点同步」）。
+/// 函数与它的用例保留 —— 阶段语义（`SessionStage`）本身没过时，将来若要
+/// 恢复可视化，这里就是现成的。
+#[allow(dead_code)]
 pub fn session_steps(stage: SessionStage) -> Node {
     let total = SessionStage::ALL.len() as u32;
     let done = stage.index() as u32 + 1;
@@ -1283,11 +1239,7 @@ pub fn session_steps(stage: SessionStage) -> Node {
         .align("center")
         .gap(GAP_XS)
         .child(label(format!("{done}/{total}"), SIZE_SMALL, TEXT_DIM).shrink(0.0))
-        .child(
-            label(stage.label(), SIZE_SMALL, TEXT_MAIN)
-                .weight(600)
-                .shrink(0.0),
-        );
+        .child(label(stage.label(), SIZE_SMALL, TEXT_MAIN).weight(600).shrink(0.0));
 
     Node::new(Tag::Div)
         .full()
@@ -1337,7 +1289,9 @@ mod progress_tests {
     fn session_steps_light_up_the_current_stage() {
         for stage in SessionStage::ALL {
             let node = session_steps(stage);
-            let filled = node.find(|item| item.get("bg") == Some(ACCENT)).len();
+            let filled = node
+                .find(|item| item.get("bg") == Some(ACCENT))
+                .len();
             assert_eq!(
                 filled,
                 stage.index() + 1,
@@ -1345,10 +1299,7 @@ mod progress_tests {
                 stage.index() + 1
             );
             let texts = node.texts();
-            assert!(
-                texts.contains(&stage.label()),
-                "{stage:?} 要写出阶段名：{texts:?}"
-            );
+            assert!(texts.contains(&stage.label()), "{stage:?} 要写出阶段名：{texts:?}");
             assert!(
                 texts.contains(&stage.pending_hint()),
                 "{stage:?} 要写出下一步提示：{texts:?}"
@@ -1356,9 +1307,7 @@ mod progress_tests {
         }
         // 分段总数固定 = 阶段总数：少一段就说明有阶段永远点不亮。
         let total = SessionStage::ALL.len();
-        let all_segments = session_steps(SessionStage::Idle)
-            .find(|item| item.has("bg"))
-            .len();
+        let all_segments = session_steps(SessionStage::Idle).find(|item| item.has("bg")).len();
         assert_eq!(all_segments, total);
     }
 
@@ -1369,14 +1318,8 @@ mod progress_tests {
         let card = error_card(&ErrorView::new(code, "write-空间不足"));
         let texts = card.texts();
         assert!(texts.contains(&code.label()), "{texts:?}");
-        assert!(
-            texts.contains(&code.advice()),
-            "「怎么办」不能省：{texts:?}"
-        );
-        assert!(
-            texts.contains(&"write-空间不足"),
-            "对端的原文要原样显示：{texts:?}"
-        );
+        assert!(texts.contains(&code.advice()), "「怎么办」不能省：{texts:?}");
+        assert!(texts.contains(&"write-空间不足"), "对端的原文要原样显示：{texts:?}");
     }
 
     /// 细节为空时不留一行空白。

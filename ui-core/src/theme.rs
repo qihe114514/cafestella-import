@@ -30,22 +30,27 @@
 // v2：三档全部带粉调（红分量 > 蓝分量 > 绿分量），与品牌粉同一家族。
 
 /// 一级面板（页面卡片、区块卡片）。
-pub const SURFACE: &str = "#201721";
+pub const SURFACE: &str = "#1E1720";
 /// 二级块（卡片内的列表行、嵌套小块）。
-pub const SURFACE_SOFT: &str = "#2B1F2C";
+pub const SURFACE_SOFT: &str = "#2A2030";
 /// 三级块（悬停 / 选中 / 需要再抬一层的块）。
-pub const SURFACE_STRONG: &str = "#38283A";
+pub const SURFACE_STRONG: &str = "#3A2B40";
 /// 一级面板的描边：只用来在彩色壁纸上划边界，淡到几乎看不见。
-pub const STROKE: &str = "rgba(240,140,180,0.12)";
+///
+/// v3 起成组列表**不描边**（`glass::group` 只给实色底），所以界面里已经没有
+/// 使用者；保留是因为调色板用例仍然断言它是合法的 `rgba()`，且将来若要给
+/// 传输条之外的容器补一层边界，这是现成的值。
+#[allow(dead_code)]
+pub const STROKE: &str = "rgba(255,170,205,0.15)";
 /// 更弱的描边（内层划分、分隔线）。
-pub const STROKE_SOFT: &str = "rgba(240,140,180,0.07)";
+pub const STROKE_SOFT: &str = "rgba(255,170,205,0.08)";
 
 // ---- 文字 ----
 //
 // 三级就够：主文（标题、数值）、次文（正文、行内值）、弱文（元信息、说明）。
 // **区块标签**用 `TEXT_DIM` 而不是更亮 —— 小字再亮就会跟标题抢注意力。
 
-pub const TEXT_MAIN: &str = "#F5F6F8";
+pub const TEXT_MAIN: &str = "#FBF7FA";
 pub const TEXT_SUB: &str = "rgba(230,233,238,0.68)";
 pub const TEXT_DIM: &str = "rgba(208,213,221,0.44)";
 pub const TEXT_FAINT: &str = "rgba(208,213,221,0.28)";
@@ -68,51 +73,45 @@ pub const INFO_BG: &str = "rgba(160,170,185,0.14)";
 // 线路色只用于章节行的序号砖，别的地方不上色。
 
 /// 游戏图标的主粉色（v2 提亮一档）。
-pub const ACCENT: &str = "#F27BA8";
+pub const ACCENT: &str = "#FF8FBA";
 /// 主操作按钮底色（比 `ACCENT` 深一档，白字才压得住）。
-pub const ACCENT_DEEP: &str = "#CB4B82";
+pub const ACCENT_DEEP: &str = "#D6508A";
 /// 进度条填充的亮端。
-pub const ACCENT_LIGHT: &str = "#FF9CC4";
+///
+/// 旧版进度条逐段在两色间插值（`ACCENT_LIGHT` → `ACCENT`）模拟渐变；
+/// v3 的进度条只有 4–6px 粗，插值看不出来，所以统一用纯 `ACCENT`。
+#[allow(dead_code)]
+pub const ACCENT_LIGHT: &str = "#FFC0D8";
 pub const TRACK: &str = "rgba(255,255,255,0.10)";
 
 /// 传输任务卡（每页顶部的 hero 卡）：底色比一级面板粉一档、描边亮粉。
 /// 它是全界面唯一「主动喊你看」的卡片 —— 传输是这只插件的头等大事。
-pub const TRANSFER_BG: &str = "#2E1823";
-pub const TRANSFER_STROKE: &str = "rgba(242,123,168,0.42)";
+pub const TRANSFER_BG: &str = "#331A27";
+pub const TRANSFER_STROKE: &str = "rgba(255,143,186,0.50)";
 /// 断点待续态（上次没传完）：底色与描边转暖黄警示。
 pub const TRANSFER_HELD_BG: &str = "#2E2416";
 pub const TRANSFER_HELD_STROKE: &str = "rgba(232,180,74,0.45)";
 
-/// 线路配色：共通线与五位角色。
+/// 线路配色：共通线 / 千岁 / 玲 / 结灯 / 番外。
 pub const LINE_COMMON: &str = "#8FA3BF";
-pub const LINE_KANNA: &str = "#d98b6a";
-pub const LINE_NATSUME: &str = "#7fa8d9";
-pub const LINE_NOZOMI: &str = "#c98ad9";
-pub const LINE_MEI: &str = "#d9c06a";
-pub const LINE_SUZUNE: &str = "#6ad9b8";
+pub const LINE_CHITOSE: &str = "#E4739F";
+pub const LINE_REI: &str = "#6EA8FE";
+pub const LINE_YUHI: &str = "#B98CFF";
+pub const LINE_EXTRA: &str = "#E0B25C";
 
-/// 按资源包标题推断线路；CG/SD 包名先去掉分组前缀再识别。
+/// 按章节标题推断线路，返回线路名。
+/// 章节标题形如「千岁线2·初恋」「番外·结灯」「共通线1·归乡」。
 pub fn chapter_line(title: &str) -> (&'static str, &'static str) {
-    let name = title.split(" · ").next().unwrap_or(title);
-    let route = name.split_once('·').map_or(name, |(_, suffix)| suffix);
-    let name = if route.starts_with("共通") {
+    let name = if title.starts_with("共通") {
         ("共通线", LINE_COMMON)
-    } else if route.starts_with("栞那") {
-        ("栞那线", LINE_KANNA)
-    } else if route.starts_with("夏目") {
-        ("夏目线", LINE_NATSUME)
-    } else if route.starts_with("墨染") {
-        ("墨染希线", LINE_NOZOMI)
-    } else if route.starts_with("愛衣") {
-        ("愛衣线", LINE_MEI)
-    } else if route.starts_with("涼音") {
-        ("涼音线", LINE_SUZUNE)
-    } else if route.starts_with("公共") {
-        ("公共资源", LINE_COMMON)
-    } else if route.starts_with("其他CG") {
-        ("其他CG", LINE_COMMON)
-    } else if route.starts_with("成人向CG") {
-        ("成人向CG", LINE_COMMON)
+    } else if title.starts_with("千岁") {
+        ("千岁线", LINE_CHITOSE)
+    } else if title.starts_with("玲") {
+        ("玲线", LINE_REI)
+    } else if title.starts_with("结灯") {
+        ("结灯线", LINE_YUHI)
+    } else if title.starts_with("番外") {
+        ("番外", LINE_EXTRA)
     } else {
         ("其他", LINE_COMMON)
     };
@@ -120,9 +119,48 @@ pub fn chapter_line(title: &str) -> (&'static str, &'static str) {
 }
 
 /// 线路筛选用的固定顺序。
-pub const LINES: [&str; 6] = ["共通线", "栞那线", "夏目线", "墨染希线", "愛衣线", "涼音线"];
+pub const LINES: [&str; 5] = ["共通线", "千岁线", "玲线", "结灯线", "番外"];
 
-// ---- 几何 ----
+// ---- 成组列表（v3 版式）----
+//
+// 版式从「一列卡片」换成 **iOS 成组列表**：一个圆角面装若干行，行间 1px 细分隔，
+// 组与组之间留白。理由不是审美 —— 宿主没有 `box-shadow`、没有渐变（见
+// docs/插件开发注意事项.md 6.2），卡片浮不起来，只能靠明度台阶分层次；
+// 而「每行一张卡」在纯实色下会变成一屏等重的方块，反而看不出分组。
+//
+// ⚠️ 宿主**没有 `font-weight`**（`prop()` 白名单里没有这个键），所以旧代码里
+// 大量 `.weight(700)` 在真机上是**空操作**。层级只能靠**字号落差 + 明度落差**建立，
+// 这也是本版刻意把标题与正文的字号差拉大到 15 / 13.5 的原因。
+
+/// 成组列表容器的圆角（iOS 的 inset grouped 是 10，这里给 14 更贴移动端）。
+pub const GROUP_RADIUS: u32 = 14;
+/// 成组列表容器的左右内边距。
+pub const GROUP_PAD_X: u32 = 15;
+/// 组内一行的上下内边距。
+pub const GROUP_ROW_PAD_Y: u32 = 13;
+/// 分隔线的粗细。宿主 `border()` 只接受整像素，1 是唯一选择。
+pub const GROUP_LINE_W: u32 = 1;
+/// 页面左右边距（16px 基础网格）。
+pub const PAGE_PAD_X: u32 = 16;
+
+// ---- 字号（v3 重新定档）----
+//
+// 全部比旧版大 1–2px：没有字重可用，小字在深色底上会糊成一片，
+// 唯一的补偿手段就是「把字放大一点、把明度差拉开」。
+/// 页面主标题（页名 / 大数字）。
+pub const TYPE_TITLE: u32 = 22;
+/// 大数字（总时长、百分比）。
+pub const TYPE_HERO: u32 = 28;
+/// 章节名 / 行标题。
+pub const TYPE_ROW: u32 = 15;
+/// 正文 / 行内值。
+pub const TYPE_BODY: u32 = 13;
+/// 元信息 / 说明。
+pub const TYPE_META: u32 = 12;
+/// 徽章。
+pub const TYPE_BADGE: u32 = 11;
+
+// ---- 圆角 ----
 
 /// 页面外壳的**上下**内边距。
 ///
@@ -133,17 +171,25 @@ pub const PAGE_PAD_Y: u32 = 18;
 ///
 /// 默认档 10 会让 6 项（全部 + 5 条线路）在 400px 窗口里超宽，得靠滚动才看得全；
 /// 收到 6 之后一屏放得下，滚动只作为兜底。
+///
+/// v3 的分段控件改用默认档（`segmented` 内部 10），因为筛选条现在包在横向滚动区里；
+/// 这个常量留给「想把筛选压到一屏放得下」的将来。
+#[allow(dead_code)]
 pub const SEGMENT_NARROW_PAD_X: u32 = 6;
-/// 一级卡片的圆角。
-pub const CARD_RADIUS: u32 = 16;
-/// 二级块的圆角。
-pub const ROW_RADIUS: u32 = 12;
-/// 一级卡片的内边距。
-pub const CARD_PAD: u32 = 14;
+/// 旧版「一级卡片」的圆角（v3 用 [`GROUP_RADIUS`]）。
+#[allow(dead_code)]
+pub const CARD_RADIUS: u32 = 18;
+/// 二级块的圆角（行内小块、代码块、绑定码框）。
+pub const ROW_RADIUS: u32 = 13;
+/// 旧版「一级卡片」的内边距（v3 用 [`GROUP_ROW_PAD_Y`] / [`GROUP_PAD_X`]）。
+#[allow(dead_code)]
+pub const CARD_PAD: u32 = 15;
 pub const GAP_XS: u32 = 6;
 pub const GAP_SM: u32 = 8;
 pub const GAP: u32 = 12;
 /// 卡片与卡片之间的间距。
+///
+/// v3 的组之间靠 [`group_heading`] 自带的上下留白分隔，这个值只剩传输条在用。
 pub const GAP_LG: u32 = 16;
 
 // ---- 按钮：最普通的那种 ----
@@ -164,12 +210,29 @@ pub const BUTTON_RADIUS: u32 = BUTTON_HEIGHT / 2;
 pub const BUTTON_PAD_Y: u32 = 13;
 
 /// 主按钮：品牌粉实底 + 白字。**全界面只有主操作用它**。
-pub const BUTTON_PRIMARY: &str = "#CB4B82";
-pub const BUTTON_PRIMARY_PRESSED: &str = "#A83A69";
+pub const BUTTON_PRIMARY: &str = "#D6508A";
+pub const BUTTON_PRIMARY_PRESSED: &str = "#B43F72";
 pub const BUTTON_PRIMARY_TEXT: &str = "#FFFFFF";
+
+// ---- 引导页的主入口按钮（比常规主按钮大一圈）----
+//
+// 它是整个插件唯一的入口：用户在插件面板里第一眼找不到「打开控制面板」，
+// 就等于插件不可用。所以给到 56 高 / 17px 字，比常规 48/15 明显一档，
+// 又不至于和页面标题（22px）抢眼。
+//
+// ⚠️ 这些值**不要**并回 `BUTTON_*`：那几个是全界面的按钮基准，
+// 调大会挤坏原生界面里所有页的排版。
+/// 主入口按钮高度。
+pub const HERO_HEIGHT: u32 = 56;
+/// 主入口按钮字号。
+pub const HERO_FONT: u32 = 17;
+/// 主入口按钮水平内边距。
+pub const HERO_PAD_X: u32 = 20;
+/// 垂直内边距：让「17px 字 + 上下内边距」落在 56 高上（与 `BUTTON_PAD_Y` 同一套逼近法）。
+pub const HERO_PAD_Y: u32 = 19;
 /// 次要按钮：带粉调的深实底 + 浅字。
-pub const BUTTON_GHOST: &str = "#33252E";
-pub const BUTTON_GHOST_PRESSED: &str = "#42303B";
+pub const BUTTON_GHOST: &str = "#342839";
+pub const BUTTON_GHOST_PRESSED: &str = "#453549";
 pub const BUTTON_GHOST_TEXT: &str = "#F2E7ED";
 /// 危险按钮：压暗的红实底 + 白字。
 pub const BUTTON_DANGER: &str = "#B4463C";
@@ -201,14 +264,22 @@ pub const CHIP_RADIUS: u32 = CHIP_HEIGHT / 2;
 // 以后要做动效只能指望宿主自己的动画 API（是否可用尚未验证）。
 
 // ---- 字号 ----
+//
+// v3 的当前档位是 `TYPE_*`（在上面）。这一组 `SIZE_*` 是旧版标尺，
+// 只剩少数地方（徽章、说明行）还在用它们；新代码请用 `TYPE_*`。
 
-/// 主数字（进度百分比、总阅读时长）。
+/// 旧版大数字（34px）。v3 用 [`TYPE_HERO`]（28px）——
+/// 29→34 的落差在没有字重可用的宿主上会显得「跳」，28 与正文的对比已经够。
+#[allow(dead_code)]
 pub const SIZE_HERO: u32 = 34;
-/// 页面主标题 / 卡片主标题。
+/// 旧版页面主标题（18px）。v3 用 [`TYPE_TITLE`]（22px）。
+#[allow(dead_code)]
 pub const SIZE_TITLE: u32 = 18;
-/// 卡片内的块标题。
+/// 旧版卡片块标题（14px）。v3 用 [`TYPE_ROW`]（15px）。
+#[allow(dead_code)]
 pub const SIZE_H2: u32 = 14;
-/// 正文。
+/// 旧版正文（13px）。v3 用 [`TYPE_BODY`]（13px，同一个值）。
+#[allow(dead_code)]
 pub const SIZE_BODY: u32 = 13;
 /// 行内值 / 次要正文。
 pub const SIZE_SMALL: u32 = 12;
@@ -229,6 +300,11 @@ pub const TRANSITION: &str = "background 220ms cubic-bezier(0.32, 0.72, 0, 1), b
 // ---- 颜色工具 ----
 
 /// 解析 `#RRGGBB`（也接受 `#RGB`），失败返回 `None`。
+///
+/// v3 的进度条不再逐段插值（见 `ACCENT_LIGHT`），所以渲染路径上没有调用者了；
+/// 用例仍然覆盖它（`parse_hex_handles_short_and_long_forms`），
+/// 而且 `lerp_hex` 依赖它 —— 两个一起留，将来要做色阶过渡还是现成的。
+#[allow(dead_code)]
 pub fn parse_hex(value: &str) -> Option<(u8, u8, u8)> {
     let body = value.strip_prefix('#')?;
     let expand = |c: char| u8::from_str_radix(&format!("{c}{c}"), 16).ok();
@@ -251,6 +327,7 @@ pub fn parse_hex(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// 在两色之间线性插值（`t` 0→a，1→b）。任一端解析失败时返回 `a` 原样。
+#[allow(dead_code)]
 pub fn lerp_hex(a: &str, b: &str, t: f32) -> String {
     let Some((ar, ag, ab)) = parse_hex(a) else {
         return a.to_string();
@@ -350,12 +427,11 @@ mod tests {
 
     #[test]
     fn chapter_line_maps_every_route() {
-        assert_eq!(chapter_line("共通线 第1章 · 起始").0, "共通线");
-        assert_eq!(chapter_line("栞那线 第2章 · 人助け").0, "栞那线");
-        assert_eq!(chapter_line("夏目线 第3章 · 心変わり").0, "夏目线");
-        assert_eq!(chapter_line("墨染希线 第4章 · テスト").0, "墨染希线");
-        assert_eq!(chapter_line("愛衣线 第5章 · 修行中").0, "愛衣线");
-        assert_eq!(chapter_line("涼音线 第1章 · 好奇心").0, "涼音线");
+        assert_eq!(chapter_line("共通线1·归乡").0, "共通线");
+        assert_eq!(chapter_line("千岁线2·初恋").0, "千岁线");
+        assert_eq!(chapter_line("玲线3·相伴").0, "玲线");
+        assert_eq!(chapter_line("结灯线1·序章").0, "结灯线");
+        assert_eq!(chapter_line("番外·结灯").0, "番外");
         assert_eq!(chapter_line("未知").0, "其他");
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "cafestella-import"
-version = "3.3.10"
+version = "4.6.16"
 edition = "2024"
 
 [lib]
@@ -8,6 +8,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cafestella-ui = { path = "ui-core" }
+# 自己生成 `psys-world-v4-http` 的绑定（wit/ 目录，含 http-server / browser / http 导出），
+# 不再用 astrobox-ng-wit —— 那个 crate 的 world 是 psys-world-v4，没有 http 导出，
+# 起不了内建 HTTP 服务器。接口类型同源，只是 world 多了 http。
+# 需要 `async-spawn`：`browser::open` 可能等用户授权，必须丢到后台 guest 任务，
+# 绝不能放在 `on_load` / `on_event` 的等待链上（项目文档 7.2 的 Dialog 教训）。
 wit-bindgen = { version = "0.57.1", features = ["async-spawn"] }
 base64 = "0.22"
 getrandom = "0.3.4"
@@ -23,10 +28,9 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 # 而 GNU 工具链的 dlltool 在本机建不出它的导入库，宿主测试整个编不过。
 # 插件本体是 wasm 组件，宿主 target 上那段代码本来就 `#[cfg]` 掉了，收窄没有行为影响。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = "0.3"
 tracing-subscriber = "0.3"
 wstd = "0.6.8"
-wasip3 = "=0.9.0"
-futures = "0.3"
 
 # ui-core 是不含宿主的纯界面树，单独成成员后可以在宿主机上跑 `cargo test -p cafestella-ui`
 # （插件本体是 wasm 组件，宿主机上编不过）。

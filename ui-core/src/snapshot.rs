@@ -23,120 +23,292 @@ pub enum Page {
     Push,
     Saves,
     Stats,
+    /// 账号：云存档归属、QQ 绑定、AstroBox 授权。
+    ///
+    /// v3 从「存档页里的一张云卡片」独立成一页：它回答的是「我的存档存到哪了、
+    /// 换台设备还找得回来吗」，和「手环上现在有几个存档」不是同一件事。
+    Account,
     Settings,
 }
 
 pub const NAV_PREFIX: &str = "nav:";
 
-/// 分片可选项。32 KB 只在手环能力协商允许时使用；旧应用自动压回 16 KB。
+/// 分片字节数可选项：越大越快；传输中断后不自动改档，按断点继续传。
+///
+/// 32 KB 档只在手环报出 `maxChunkBytes >= 32768` 时可用（3.2.0 起的应用）；
+/// 旧应用会在 `hello-ok` 之后被插件自动压回 16 KB，界面上看到的是**压回之后**的值。
 pub const CHUNK_OPTIONS: [usize; 3] = [8192, 16384, 32768];
 
-/// 两档都逐片确认，激进档使用更大的默认分片。
+/// 传输模式：**「正常」按每 4 片确认跑，「激进」几乎不确认、把消息数压到最低**。
+///
+/// 两者的差别不只是分片大小，而是**确认的粒度**——而确认粒度正是这条链路上
+/// 最贵的东西（手环每回一条都要在它那根 JS 线程上组包、走一次 interconnect）：
+///
+/// | | 正常（校验） | 激进（不校验） |
+/// |---|---|---|
+/// | 分片 | 16 KB（单条约 22 KB） | 32 KB（单条约 43 KB） |
+/// | 累计确认 | 每 4 片 / 90 ms | 写满在途 8 片 / 1.2 秒 |
+/// | 飞行窗口 | 6–10 片、128 KB 在途 | 6–8 片（字节闸门定）、256 KB 在途 |
+/// | 巡视节拍 | 60 ms | 25 ms |
+/// | 停滞判定 | 1.5–5 秒 | 不低于 6 秒 |
+/// | 丢片恢复 | `gap` 立刻补 | 粗确认报告位点 + 停滞重发 |
+///
+/// 两档在**同样约 13.7 MB 的全量章节**上的量级差别（按包内 334 个文件的真实切分算）：
+/// 正常档 993 条数据消息 + 约 250 条确认；激进档 591 条数据消息 + 约 37 条确认。
+/// 链路瓶颈是「每条消息的固定开销」而不是写盘（手环写 16 KB 实测只要 19 ms），
+/// 所以消息总数就是这个档位能拿到的速度上限：**总消息数少 49%**。
+///
+/// 激进档**不是「不检查」**：每片都不回执，但位点每写满在途 8 片或 1.2 秒报一次，丢片仍由
+/// `gap` 与停滞重发兜底，传完还有 `complete` + `pack.list` 核对。它的代价是「万一链路
+/// 在这批字节里出错，要重发一整窗」。
+///
+/// 选哪一档**由用户定**，但插件会按手环上报的能力收紧：旧应用不认识 `turbo`，
+/// 插件自动退回 `Steady`（与协议里其余能力同一条规矩：协商，不靠版本号猜）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransferMode {
     Steady,
     Turbo,
 }
 
-/// 两档协议参数的唯一事实来源，发片与界面说明共用。
+/// 一个模式在协议里的全部数字。**只有这一份**：插件按它发片，界面按它写说明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModeParams {
+    /// 分片负载字节数（base64 之前的原始字节）。
     pub chunk_bytes: usize,
+    /// 新传输的起始飞行窗口（片）。
     pub initial_window: usize,
+    /// 飞行窗口上限（片）。
     pub window_cap: usize,
+    /// 在途未确认的**负载字节**上限。
     pub inflight_bytes: usize,
+    /// 一条消息的线上尺寸硬闸门（JSON 字节数）。
     pub wire_bytes: usize,
+    /// 回执节拍：每几片一条累计确认（0 = 不按片数触发）。
     pub ack_every: usize,
+    /// 回执节拍的时间上限（毫秒）。
     pub ack_ms: u64,
+    /// 传输巡视的节拍（毫秒）。
     pub tick_ms: u64,
+    /// 停滞判定的下限（毫秒）。粗确认档必须比确认间隔宽得多，否则会误判。
     pub stall_floor_ms: u64,
+    /// 连续几次停滞才放弃自动续传。
     pub give_up_stalls: u8,
 }
 
 impl TransferMode {
     pub const ALL: [TransferMode; 2] = [TransferMode::Steady, TransferMode::Turbo];
+
     pub const fn wire(self) -> &'static str {
         match self {
-            Self::Steady => "steady",
-            Self::Turbo => "turbo",
+            TransferMode::Steady => "steady",
+            TransferMode::Turbo => "turbo",
         }
     }
+
+    /// 握手/`begin` 里认的字符串。**不认识的模式一律按正常处理**：
+    /// 老手环收到 `turbo` 只会用它的保守值，不认识的那一侧永远不该被放大。
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.wire() == value)
     }
+
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Steady => "正常",
-            Self::Turbo => "激进",
+            TransferMode::Steady => "正常",
+            TransferMode::Turbo => "激进",
         }
     }
+
+    /// 设置页那一行说明。**必须写清代价**：激进档丢片要多重发一窗，不是白来的快。
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::Steady => "逐片确认，默认使用 16 KB 分片",
-            Self::Turbo => "逐片确认，默认使用 32 KB 分片",
+            TransferMode::Steady => "每 4 片确认一次：丢片立刻补，最稳",
+            TransferMode::Turbo => "减少确认回包：速度更快，丢片要重发一整窗",
         }
     }
+
     pub const fn params(self) -> ModeParams {
         match self {
-            Self::Steady => ModeParams {
+            TransferMode::Steady => ModeParams {
                 chunk_bytes: 16384,
-                initial_window: 1,
-                window_cap: 1,
-                inflight_bytes: 16 * 1024,
+                initial_window: 6,
+                window_cap: 10,
+                inflight_bytes: 128 * 1024,
+                // 16 KB → base64 21846 + JSON 约 200 = 约 22 KB。
                 wire_bytes: 32 * 1024,
-                ack_every: 1,
+                ack_every: 4,
                 ack_ms: 90,
                 tick_ms: 60,
                 stall_floor_ms: 1500,
                 give_up_stalls: 6,
             },
-            Self::Turbo => ModeParams {
+            TransferMode::Turbo => ModeParams {
                 chunk_bytes: 32768,
-                initial_window: 1,
-                window_cap: 1,
-                inflight_bytes: 32 * 1024,
+                initial_window: 6,
+                // **8 片是字节闸门算出来的，不是拍的**：256 KB ÷ 32 KB = 8。
+                // 写 16 只是好看，实际永远到不了（在途字节先撞闸），
+                // 而 `ack_every` 若按 16 配就永远触发不到。
+                window_cap: 8,
+                inflight_bytes: 256 * 1024,
+                // 32 KB → base64 43692 + JSON 约 200 = 约 43 KB。
+                // 仍只有把 SAR 打崩的 78–88 KB 那一档的一半。
                 wire_bytes: 48 * 1024,
-                ack_every: 1,
-                ack_ms: 90,
+                // 写满在途的 8 片就报一次位点（另有 1.2 秒的时间兜底）。
+                ack_every: 8,
+                ack_ms: 1200,
                 tick_ms: 25,
                 stall_floor_ms: 6000,
                 give_up_stalls: 4,
             },
         }
     }
+
+    /// 切模式时顺手把分片放到这一档该有的值（用户仍可以再单独调）。
     pub const fn default_chunk(self) -> usize {
         self.params().chunk_bytes
     }
 }
+
 impl Default for TransferMode {
     fn default() -> Self {
-        Self::Steady
+        TransferMode::Steady
     }
 }
 
 #[cfg(test)]
 mod transfer_mode_tests {
     use super::*;
+
+    /// 两档的**相对关系**是这份设计的全部意义：激进档的每一项都必须更宽松，
+    /// 否则「切过去更快」就是假的，用户白点一次。
+    ///
+    /// 窗口按**片数**比没有意义（分片本来就变大了）：真正决定吞吐的是**在途字节**
+    /// 与「每条数据消息摊到多少确认」。所以窗口这里比的是在途字节与字节闸门算出的片数。
     #[test]
-    fn mode_parameters_keep_transport_safe_and_recoverable() {
+    fn turbo_is_strictly_looser_than_steady() {
         let steady = TransferMode::Steady.params();
         let turbo = TransferMode::Turbo.params();
+        assert!(turbo.chunk_bytes > steady.chunk_bytes, "分片要更大");
         assert!(
-            turbo.chunk_bytes > steady.chunk_bytes && turbo.inflight_bytes > steady.inflight_bytes
+            turbo.inflight_bytes > steady.inflight_bytes,
+            "在途字节要更多"
         );
-        assert!(turbo.stall_floor_ms >= turbo.ack_ms * 3);
+        assert!(
+            turbo.ack_every > steady.ack_every,
+            "确认要更稀：这才是快的主因"
+        );
+        assert!(turbo.ack_ms > steady.ack_ms, "确认的时间上限也要放宽");
+        assert!(turbo.tick_ms < steady.tick_ms, "巡视要更勤，好把窗口填满");
+        assert!(
+            turbo.stall_floor_ms > steady.stall_floor_ms,
+            "确认稀了，停滞判定必须跟着放宽"
+        );
+        // 「每一片数据要配多少条确认」——这才是用户感受到的快慢。
+        let steady_cost = 1.0 / steady.ack_every as f64;
+        let turbo_cost = 1.0 / turbo.ack_every as f64;
+        assert!(
+            turbo_cost < steady_cost,
+            "激进档每条数据摊到的确认必须更少（{turbo_cost:.3} vs {steady_cost:.3}）"
+        );
+        // 起始窗口不许超过上限（否则第一拍就按超限的片数发）。
         for mode in TransferMode::ALL {
             let params = mode.params();
-            assert_eq!(TransferMode::parse(mode.wire()), Some(mode));
-            assert!(CHUNK_OPTIONS.contains(&mode.default_chunk()));
-            assert_eq!((params.initial_window, params.window_cap, params.ack_every), (1, 1, 1));
             assert!(
-                params.ack_every
-                    <= (params.inflight_bytes / params.chunk_bytes).min(params.window_cap)
+                params.initial_window <= params.window_cap,
+                "{mode:?}：起始窗口 {} 不能超过上限 {}",
+                params.initial_window,
+                params.window_cap
             );
+        }
+    }
+
+    /// 线上尺寸是**硬闸门**，不是性能参数：单条消息一旦越过 SAR 崩过的那一档，
+    /// 用户看到的是「连不上」而不是「慢」。两档都得留足余量（32 KB 分片的 base64 约 43 KB）。
+    #[test]
+    fn wire_limit_leaves_room_but_stays_under_the_crash_size() {
+        for mode in TransferMode::ALL {
+            let params = mode.params();
+            let encoded = params.chunk_bytes.div_ceil(3) * 4;
             assert!(
-                params.wire_bytes > params.chunk_bytes.div_ceil(3) * 4
-                    && params.wire_bytes <= 64 * 1024
+                params.wire_bytes > encoded,
+                "{mode:?}：上限 {} 装不下 {} 字节分片的 base64（{encoded}）",
+                params.wire_bytes,
+                params.chunk_bytes
+            );
+            // 2026-10-07 打崩 SAR 的是 78–88 KB 的批量消息；单条始终要明显低于它。
+            assert!(
+                params.wire_bytes <= 64 * 1024,
+                "{mode:?}：单条上限不许逼近 SAR 崩过的尺寸"
+            );
+        }
+    }
+
+    /// 停止灯：确认的**片数门槛不能超过实际在途片数**。
+    ///
+    /// 在途片数不是 `window_cap`，而是 `min(window_cap, inflight_bytes / chunk_bytes)` ——
+    /// 字节闸门往往先到（激进档 256 KB ÷ 32 KB = 8 片，而上限写的是 16）。
+    /// 门槛高于真在途数的话那行配置永远不会触发，实际全靠时间节拍：
+    /// 读代码的人以为「每 N 片确认一次」在发生，调这个数的人也以为自己在调确认频率。
+    /// 这是一条**静默失效**的配置，必须钉住。
+    #[test]
+    fn ack_every_never_exceeds_the_effective_window() {
+        for mode in TransferMode::ALL {
+            let params = mode.params();
+            let by_bytes = params.inflight_bytes / params.chunk_bytes.max(1);
+            let effective = params.window_cap.min(by_bytes.max(1));
+            assert!(
+                params.ack_every > 0 && params.ack_every <= effective,
+                "{mode:?}：确认门槛 {} 超过了实际在途片数 {}（window_cap {} / 字节闸门 {} 片），\
+                 那行数字永远触发不到",
+                params.ack_every,
+                effective,
+                params.window_cap,
+                by_bytes
+            );
+        }
+    }
+
+    /// 停滞判定必须宽于「一次确认的间隔」，否则会把自己的确认节拍判成停滞：
+    /// 激进档每 1.2 秒才报一次位点，判定下限却只有 1.5 秒的话，一次抖动就整窗重发。
+    #[test]
+    fn stall_floor_comfortably_exceeds_the_ack_interval() {
+        for mode in TransferMode::ALL {
+            let params = mode.params();
+            assert!(
+                params.stall_floor_ms >= params.ack_ms * 3,
+                "{mode:?}：停滞下限 {}ms 至少该是确认间隔 {}ms 的 3 倍",
+                params.stall_floor_ms,
+                params.ack_ms
+            );
+        }
+    }
+
+    /// 模式名是协议字符串：拼写一改，手环就认不出来（然后静默退回上一档）。
+    #[test]
+    fn mode_wire_names_round_trip() {
+        for mode in TransferMode::ALL {
+            assert_eq!(TransferMode::parse(mode.wire()), Some(mode));
+        }
+        assert_eq!(TransferMode::parse(""), None);
+        assert_eq!(
+            TransferMode::parse("Steady"),
+            None,
+            "大小写不宽容：协议里是固定小写"
+        );
+        assert_eq!(
+            TransferMode::default(),
+            TransferMode::Steady,
+            "默认必须是稳的那一档"
+        );
+    }
+
+    /// 默认分片要真的落在可选档位里 —— 否则设置页会出现一个「没有任何按钮高亮」的状态。
+    #[test]
+    fn every_mode_default_chunk_is_a_selectable_option() {
+        for mode in TransferMode::ALL {
+            assert!(
+                CHUNK_OPTIONS.contains(&mode.default_chunk()),
+                "{mode:?} 的默认分片 {} 不在 CHUNK_OPTIONS 里",
+                mode.default_chunk()
             );
         }
     }
@@ -178,23 +350,31 @@ pub fn chunk_label(bytes: usize) -> String {
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Push, Page::Saves, Page::Stats, Page::Settings];
+    pub const ALL: [Page; 5] = [
+        Page::Push,
+        Page::Saves,
+        Page::Stats,
+        Page::Account,
+        Page::Settings,
+    ];
 
     pub const fn wire(self) -> &'static str {
         match self {
             Page::Push => "push",
             Page::Saves => "saves",
             Page::Stats => "stats",
+            Page::Account => "account",
             Page::Settings => "settings",
         }
     }
 
-    /// 导航标签。**一律两个字**：标签一长，导航条在 400px 窗口里就装不下（见 `glass::nav_bar`）。
+    /// 导航标签。**一律两个字**：标签一长，四项导航在 400px 窗口里就装不下。
     pub const fn label(self) -> &'static str {
         match self {
             Page::Push => "推送",
             Page::Saves => "存档",
             Page::Stats => "统计",
+            Page::Account => "账号",
             Page::Settings => "设置",
         }
     }
@@ -234,6 +414,14 @@ pub enum SessionStage {
     Transferring,
 }
 
+/// 首次连接后串行读取手环数据的进度。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialSyncView {
+    pub completed: usize,
+    pub total: usize,
+    pub current: String,
+}
+
 impl SessionStage {
     pub const ALL: [SessionStage; 7] = [
         SessionStage::Idle,
@@ -260,8 +448,8 @@ impl SessionStage {
             SessionStage::ChannelRegistered => "回包通道已就绪",
             SessionStage::AppAlive => "手环应用已响应",
             SessionStage::Handshaked => "能力协商完成",
-            SessionStage::CatalogReady => "资源包清单已读取",
-            SessionStage::Transferring => "资源包同步中",
+            SessionStage::CatalogReady => "章节列表已同步",
+            SessionStage::Transferring => "章节同步中",
         }
     }
 
@@ -274,8 +462,8 @@ impl SessionStage {
                 "正在等手环应用响应（没反应就在手环上打开《星光咖啡馆与死神之蝶》）"
             }
             SessionStage::AppAlive => "正在协商版本与能力…",
-            SessionStage::Handshaked => "正在读取手环上已安装的资源包…",
-            SessionStage::CatalogReady => "可以同步补全资源包了",
+            SessionStage::Handshaked => "正在读取手环上已安装的章节…",
+            SessionStage::CatalogReady => "可以点某一章的「同步」了",
             SessionStage::Transferring => "传输中，请把手环停在《星光咖啡馆与死神之蝶》页面",
         }
     }
@@ -423,7 +611,6 @@ pub struct PackView {
     pub title: String,
     pub minutes: usize,
     pub bytes: usize,
-    pub files: usize,
     pub scenes: usize,
     pub dialogues: usize,
     pub installed: bool,
@@ -457,48 +644,18 @@ impl PackView {
     /// **一行说完**：上一版分两行（「阅读约 54 分钟 · 736 KB · 41 幕」+「共通线 · 1066 句对白」），
     /// 15 行列表就是 30 行小字。线路名不进这一行 —— 行首的序号砖已经用颜色在标线路了。
     pub fn meta_line(&self) -> String {
-        if self.minutes == 0 && self.scenes == 0 && self.dialogues == 0 {
-            return format!(
-                "{} 个文件 · {}",
-                self.files,
-                super::human_bytes(self.bytes)
-            );
-        }
+        // 列表行只放**两个数字**：阅读时长与体积。幕数 / 句数在窄窗里会折成两三行，
+        // 而且它们对「要不要现在同步」这个决定没有帮助。
         format!(
-            "{} · {} · {} 幕 · {} 句",
+            "{} · {}",
             self.minutes_label(),
-            super::human_bytes(self.bytes),
-            self.scenes,
-            self.dialogues
+            super::human_bytes(self.bytes)
         )
     }
 
     /// 是否属于当前线路筛选。
     pub fn in_line(&self, filter: Option<&str>) -> bool {
         filter.is_none_or(|line| super::theme::chapter_line(&self.title).0 == line)
-    }
-}
-
-#[cfg(test)]
-mod pack_view_tests {
-    use super::PackView;
-
-    #[test]
-    fn supplementary_pack_meta_uses_file_count_and_size() {
-        let view = PackView {
-            number: 0,
-            id: "成人资源1".into(),
-            title: "补全资源包".into(),
-            minutes: 0,
-            bytes: 17_009_182,
-            files: 1054,
-            scenes: 0,
-            dialogues: 0,
-            installed: false,
-            queued: false,
-            active: false,
-        };
-        assert_eq!(view.meta_line(), "1054 个文件 · 16.22 MB");
     }
 }
 
@@ -520,7 +677,10 @@ pub struct TransferView {
     pub total: usize,
     pub chunks_done: usize,
     pub chunks_total: usize,
+    /// 近 500 ms 的确认吞吐，仅用于显示当前速度。
     pub speed_kbps: f64,
+    /// 从本次传输开始至今的平均吞吐，用于估算剩余时间。
+    pub average_speed_kbps: f64,
     pub rtt_ms: u64,
     pub retries: u8,
     pub resumed: bool,
@@ -540,11 +700,11 @@ pub struct TransferView {
 impl TransferView {
     /// 剩余时间（秒）。速度太低或已经传完时返回 `None`。
     pub fn eta_seconds(&self) -> Option<u64> {
-        if self.speed_kbps <= 0.5 || self.received >= self.total {
+        if self.average_speed_kbps <= 0.5 || self.received >= self.total {
             return None;
         }
         let remaining_kb = (self.total - self.received) as f64 / 1024.0;
-        Some((remaining_kb / self.speed_kbps).round() as u64)
+        Some((remaining_kb / self.average_speed_kbps).round() as u64)
     }
 
     pub fn eta_label(&self) -> String {
@@ -597,8 +757,36 @@ pub struct SaveSlotView {
     pub saved_at: u64,
     pub pack_id: String,
     pub pack_scene: usize,
-    /// 存档记的章节包没装在手环上 —— 读档之前得先同步那一章。
+    /// 存档记的章节资源包没装在手环上 —— 只影响图片，正文仍可读。
     pub missing: bool,
+    /// 这条存档是云同步为避免覆盖而保留的冲突副本（存档对象里带 `cloudConflict`）。
+    pub conflict: bool,
+}
+
+/// 共通线图片随 RPK 内置；番外正文也内置，但成人 CG 由结灯线资源包提供。
+const BUILTIN_STORY_PACKS: &[&str] = &["共通线"];
+const ASSET_PACKS_BY_STORY: &[(&str, &str)] = &[("番外·结灯", "结灯线")];
+
+fn chapter_belongs_to_pack(chapter_id: &str, pack_id: &str) -> bool {
+    chapter_id == pack_id
+        || (!pack_id.is_empty()
+            && chapter_id.starts_with(pack_id)
+            && chapter_id[pack_id.len()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit() || next == '·'))
+}
+
+fn pack_available(pack_id: &str, installed: &[String]) -> bool {
+    BUILTIN_STORY_PACKS
+        .iter()
+        .any(|id| chapter_belongs_to_pack(pack_id, id))
+        || installed
+            .iter()
+            .any(|id| chapter_belongs_to_pack(pack_id, id))
+        || ASSET_PACKS_BY_STORY.iter().any(|(chapter, asset_pack)| {
+            pack_id == *chapter && installed.iter().any(|id| id == asset_pack)
+        })
 }
 
 impl SaveSlotView {
@@ -643,7 +831,14 @@ impl SaveSlotView {
             // 手环侧的场景号也是 `currentScene + 1`，两边保持一致。
             scene: number("currentScene") + 1,
             saved_at: number("savedAt") as u64,
-            missing: !pack_id.is_empty() && !installed.iter().any(|id| id == &pack_id),
+            // 2.0 起资源包按线路合并：存档里的 `packId` 是**章节身份**（「共通线1·归乡」），
+            // 手环注册表里装的却是线路包（「共通线」）。只做全等比较会把所有存档标成「未安装」——
+            // 2026-09 真机就是这么报上来的。判据：全等，或者已装的是它所属线路包的前缀
+            // 且分界正好落在数字 / 「·」上（避免「玲线」误配「玲线外传」这类假设性名字）。
+            missing: !pack_id.is_empty() && !pack_available(&pack_id, installed),
+            conflict: value
+                .get("cloudConflict")
+                .is_some_and(|metadata| metadata.is_object()),
             pack_id,
             pack_scene: number("packScene"),
         }
@@ -679,9 +874,13 @@ impl SaveSlotView {
         super::theme::format_time_ms(self.saved_at)
     }
 
-    /// 这一条能不能读：章节包在手环上。
+    /// 这一条能不能读档。
+    ///
+    /// **始终为 true**：剧情正文随手环应用内置，章节资源包只影响图片。
+    /// 手环端 `saves.ux` 已明确「没装包也能读，只是没有图片，阅读页走纯文本」，
+    /// 插件不能拿资源包状态把读档整条路堵死。
     pub fn readable(&self) -> bool {
-        !self.missing
+        true
     }
 }
 
@@ -698,7 +897,7 @@ pub fn manual_save_count(rows: &[SaveSlotView]) -> usize {
     rows.iter().filter(|save| !save.is_auto()).count()
 }
 
-/// 存档所在章节没装的条数 —— 这些条目不能读，界面上要标出来。
+/// 存档所在章节的资源没同步的条数 —— 只影响图片，不影响读档。
 pub fn missing_save_count(rows: &[SaveSlotView]) -> usize {
     rows.iter().filter(|save| save.missing).count()
 }
@@ -888,10 +1087,10 @@ impl Default for Limits {
         Self {
             request_timeout_ms: 1000,
             saves_timeout_ms: 2000,
-            retry_delay_ms: 60,
-            max_retries: 6,
+            retry_delay_ms: 120,
+            max_retries: 5,
             initial_window: 6,
-            probe_interval_ms: 2500,
+            probe_interval_ms: 5000,
             probe_attempts: 12,
             max_pack_bytes: 20_000_000,
         }
@@ -904,16 +1103,14 @@ impl Limits {
     }
 
     pub fn probe_label(&self) -> String {
-        format!("{} ms × {} 次", self.probe_interval_ms, self.probe_attempts)
+        // v3 的连接探测没有「次数上限」：前 30 秒 2.5 秒一次，之后 6 秒一次，永远重试。
+        format!("{} ms 心跳 · 自动重连", self.probe_interval_ms)
     }
 }
 
 /// 一页需要的全部数据。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
-    pub native_ui: bool,
-    pub probe_send_failed: bool,
-    pub panel_probe_pending: bool,
     pub page: Page,
     pub version: String,
     /// 连接走到了哪一步。推送页的分段进度条按它点亮。
@@ -930,22 +1127,37 @@ pub struct Snapshot {
     /// 后者要么重传、要么清理注册表，用户得看得见才能决定。
     pub installed_broken: Vec<String>,
     pub transfer: Option<TransferView>,
-    pub verifying_install: bool,
+    /// 已尝试与当前手环通信，但 3 秒内未收到数据。
+    pub transfer_recovery_hint: bool,
+    /// 打开控制面板前的权限与手环回执预检进度。
+    pub panel_preflight: Option<String>,
+    pub panel_preflight_error: Option<String>,
+    pub panel_can_open_without_probe: bool,
     pub resume: Option<ResumeView>,
     /// 重连后手环应用已就绪、但断点回包还没到：界面在这段盲区里显示
     /// 「正在查询手环上的断点…」，而不是什么都不说。
     pub resume_checking: bool,
+    /// 插件目录中是否有可离线查看的手环存档 / 统计快照。
+    pub saves_cached: bool,
+    pub stats_cached: bool,
+    /// 首次连接后正在读取手环资料时显示；完成或失败收口后隐藏。
+    pub initial_sync: Option<InitialSyncView>,
     pub cache_bytes: usize,
     pub cache_files: usize,
     pub chunk_bytes: usize,
+    /// 用户选的传输模式（正常 / 激进）。手环能力不够时插件会把它压回 `Steady`，
+    /// 所以这里显示的是**实际生效**的那一档。
     pub transfer_mode: TransferMode,
-    /// 当前手环不支持激进档时，界面显示真实回退原因。
+    /// 手环不接受激进档的原因（空串 = 没有限制）。界面据此解释「为什么点了激进还是正常跑」。
     pub turbo_blocked: String,
     /// 待同步的章节号（先进先出）。
     pub queue: Vec<usize>,
+    pub catalog_ready: bool,
+    pub verifying_pack: Option<String>,
+    pub verify_missing: bool,
+    pub restart_pack: Option<String>,
     pub status: String,
     pub status_kind: StatusKind,
-    pub auto_launch: bool,
     /// 悬停中的元素 id；`None` 表示没有。
     pub hover: Option<String>,
     /// 按下中的按钮动作 id；`None` 表示没有。
@@ -995,14 +1207,35 @@ pub struct Snapshot {
     pub save_export: Option<SaveExportView>,
     /// 上一次「从剪贴板导入」的结果；`None` 表示还没导入过。
     pub save_import: Option<SaveImportView>,
+    /// 手环交给插件的“当前游戏进度”快照。存在时，存档页把每个槽都变成可点的
+    /// 写入目标：空槽显示“保存到这里”，已有槽显示“覆盖”。
+    pub pending_current_save: Option<SaveSlotView>,
     pub cloud_phase: String,
     pub cloud_detail: String,
     pub cloud_migration_pending: bool,
-    pub cloud_migration_ready: bool,
-    pub cloud_account_name: String,
+    /// 已授权并绑定后，主账号名是 QQ 昵称；空串表示还没绑定。
+    pub cloud_qq_name: String,
+    /// 完整 QQ 号。只在已绑定且服务端返回时填入，空串表示未绑定。
     pub cloud_qq: String,
+    /// AstroBox 关联账号名（只做关联，不冒充主账号）。
+    pub cloud_account_name: String,
     pub cloud_code: String,
+    /// 绑定码到期时刻（ISO 8601 UTC），由服务端返回。
     pub cloud_expires_at: String,
+    /// 账号授权状态：`idle` / `authorizing` / `authorized` / `denied` / `error`。
+    pub account_auth: String,
+    /// 在线设备列表（顶栏设备选择器用；空表示没查到）。
+    pub devices: Vec<DeviceView>,
+    /// 当前选中的设备地址；不在列表里时为空。
+    pub selected_device: String,
+    /// 官方源最新版本（检查更新后才有值）。
+    pub update_latest: String,
+    /// 当前运行版本是否落后于官方源。
+    pub update_available: bool,
+    /// 更新检查的一句话结果（正在检查 / 已是最新 / 有新版本 / 失败）。
+    pub update_status: String,
+    /// 插件项目官网。
+    pub website: String,
     /// 手环上的阅读统计。`None` 表示这一轮还没读到（还没连上 / 还没点刷新）。
     ///
     /// 与存档同一口径：**原始回包在插件侧解**（`ReadingStatsView::from_json`），
@@ -1028,9 +1261,6 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
-            native_ui: false,
-            probe_send_failed: false,
-            panel_probe_pending: false,
             stage: SessionStage::Idle,
             error: None,
             installed_broken: Vec::new(),
@@ -1041,18 +1271,27 @@ impl Default for Snapshot {
             library_error: String::new(),
             installed: Vec::new(),
             transfer: None,
-            verifying_install: false,
+            transfer_recovery_hint: false,
+            panel_preflight: None,
+            panel_preflight_error: None,
+            panel_can_open_without_probe: false,
             resume: None,
             resume_checking: false,
+            saves_cached: false,
+            stats_cached: false,
+            initial_sync: None,
             cache_bytes: 0,
             cache_files: 0,
             chunk_bytes: 16384,
             transfer_mode: TransferMode::Steady,
             turbo_blocked: String::new(),
             queue: Vec::new(),
+            catalog_ready: false,
+            verifying_pack: None,
+            verify_missing: false,
+            restart_pack: None,
             status: String::new(),
             status_kind: StatusKind::Info,
-            auto_launch: true,
             hover: None,
             pressed: None,
             brand: None,
@@ -1068,14 +1307,22 @@ impl Default for Snapshot {
             saves_notice: String::new(),
             save_export: None,
             save_import: None,
+            pending_current_save: None,
             cloud_phase: "loading".into(),
             cloud_detail: String::new(),
             cloud_migration_pending: false,
-            cloud_migration_ready: false,
-            cloud_account_name: String::new(),
+            cloud_qq_name: String::new(),
             cloud_qq: String::new(),
+            cloud_account_name: String::new(),
             cloud_code: String::new(),
             cloud_expires_at: String::new(),
+            account_auth: "idle".into(),
+            devices: Vec::new(),
+            selected_device: String::new(),
+            update_latest: String::new(),
+            update_available: false,
+            update_status: String::new(),
+            website: "https://miband.qihe0507.top/".into(),
             stats: None,
             stats_error: String::new(),
             stats_supported: false,
@@ -1092,10 +1339,10 @@ impl Default for Snapshot {
 
 impl Snapshot {
     pub fn installed_count(&self) -> usize {
-        self.installed.iter().filter(|record| !record.stale).count()
+        self.installed.len()
     }
 
-    /// 还没装到手环的资源包数。
+    /// 还没装到手环的内置章节数。
     pub fn pending_count(&self) -> usize {
         self.library.iter().filter(|pack| !pack.installed).count()
     }
@@ -1137,7 +1384,7 @@ impl Snapshot {
         format!("{:.1}", self.pending_minutes() as f64 / 60.0)
     }
 
-    /// 旧版本残留的已安装资源包。
+    /// 旧版本残留的已安装章节。
     pub fn stale_installed(&self) -> Vec<&InstalledView> {
         self.installed
             .iter()
@@ -1145,13 +1392,11 @@ impl Snapshot {
             .collect()
     }
 
-    /// 传输**真的在跑**吗（同步/继续按钮据此禁用）。
+    /// 传输**真的在跑**吗（同步/继续与传输设置按钮据此禁用）。
     ///
-    /// ⚠️ 卡在「等手环确认」并且已经过期的那一态**不算在传**：应用被挂起时插件挂的
-    /// ready 定时器会丢，这一态就再也没人回收。旧写法（`started && !ready`）把它算成
-    /// 「正在传」，于是所有同步/继续按钮永久禁用 —— 重连之后用户点「继续传输」什么都不发生
-    /// （2026-10-02 真机）。过期之后按钮必须放回来，重来由插件侧 `start_transfer`
-    /// 的过期判定接管。
+    /// 等握手与 `ready=true` 的数据阶段都算在传；但已经过期/停滞的那一态不算：
+    /// 应用被挂起时定时器会丢，若不把它放回来，所有同步/继续按钮会永久禁用
+    /// （2026-10-02 真机）。过期之后重来由插件侧 `start_transfer` 的过期判定接管。
     pub fn is_transferring(&self) -> bool {
         self.transfer
             .as_ref()
@@ -1171,7 +1416,7 @@ impl Snapshot {
     pub fn is_pressed(&self, action: &str) -> bool {
         self.pressed.as_deref() == Some(action)
     }
-    /// 按线路筛选后的资源包。
+    /// 按线路筛选后的章节。
     pub fn filtered_library(&self) -> Vec<&PackView> {
         self.library
             .iter()
@@ -1205,7 +1450,7 @@ impl Snapshot {
     /// **每次调用都现算**，输入只有两样：
     /// - [`Snapshot::save_auto`] / [`Snapshot::save_slots`] —— 手环回包的**原始**对象；
     /// - [`Snapshot::installed`] —— **当前**的已安装章节列表（顶栏那句
-    ///   「已连接 · 已装 N/M 个资源包」读的就是同一份）。
+    ///   「已连接 · N/15 章已安装」读的就是同一份）。
     ///
     /// 判定本身也只有一份实现（[`crate::saves::band_rows`] → `SaveSlotView::from_json`），
     /// 所以「手环上装了哪几章」这一个事实，只会有一个结论。
@@ -1265,10 +1510,10 @@ impl Snapshot {
     /// 就说清依据是「没有回应版本查询」。
     pub fn band_game_legacy_hint(&self) -> String {
         if self.band_version.is_empty() {
-            "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与资源包格式都已更换，旧版读不了新资源包".into()
+            "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（没有回应版本查询）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包".into()
         } else {
             format!(
-                "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（v{}）。2.0 起存档结构与资源包格式都已更换，旧版读不了新资源包",
+                "手环上的《星光咖啡馆与死神之蝶》是 1.x 旧版（v{}）。2.0 起存档结构与章节包格式都已更换，旧版读不了新章节包",
                 self.band_version
             )
         }
@@ -1338,11 +1583,11 @@ impl Snapshot {
     /// 页面标题右侧的一句话状态。
     pub fn head_line(&self) -> String {
         if self.library.is_empty() {
-            return "资源包不可用".into();
+            return "章节包不可用".into();
         }
         if self.device.connected && self.device.alive {
             format!(
-                "已连接 · 已装 {}/{} 个资源包",
+                "已连接 · {}/{} 章已安装",
                 self.installed_count(),
                 self.library.len()
             )
@@ -1353,16 +1598,16 @@ impl Snapshot {
         }
     }
 
-    /// 推送页「资源库」卡片里「接下来」那一行：**只挑最要紧的一件事**，一句话说清。
+    /// 推送页「章节库」卡片里「接下来」那一行：**只挑最要紧的一件事**，一句话说清。
     ///
-    /// 上一版这里是一张列了 3~5 条的清单（未装资源、传输中提醒、未完成传输、队列），
+    /// 上一版这里是一张列了 3~5 条的清单（未装章节、传输中提醒、未完成传输、队列），
     /// 每条都带颜色圆点，读起来像日志而不像建议。实际上这四件事里**永远只有第一件**
     /// 需要用户动手，其余的等它变成第一件时再说。
     pub fn next_step(&self) -> (StatusKind, String) {
         if !self.library_error.is_empty() {
             return (
                 StatusKind::Bad,
-                "插件里的补全资源包读不出来，重装一次插件试试".into(),
+                "插件里的章节包读不出来，重装一次插件试试".into(),
             );
         }
         if !self.device.connected {
@@ -1374,20 +1619,20 @@ impl Snapshot {
                 "在手环上打开《星光咖啡馆与死神之蝶》，这里就会自动接上".into(),
             );
         }
-        // 旧代游戏排在「还有资源包没同步」前面：先解决版本问题。
+        // 旧代游戏排在「还有几章没同步」前面：它连一章都同步不了，先解决版本问题。
         if self.band_game_legacy {
             return (
                 StatusKind::Bad,
-                "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步资源包".into(),
+                "手环上是 1.x 旧版游戏：先卸载重装 2.0 版，再同步章节".into(),
             );
         }
         if self.pending_count() > 0 {
             return (
                 StatusKind::Info,
-                format!("还有 {} 个资源包没同步到手环", self.pending_count()),
+                format!("还有 {} 章没同步到手环", self.pending_count()),
             );
         }
-        (StatusKind::Good, "资源包都装好了，去手环上开玩吧".into())
+        (StatusKind::Good, "章节都装好了，去手环上开玩吧".into())
     }
 
     /// 章节号 → 标题，用于队列显示。
@@ -1395,7 +1640,7 @@ impl Snapshot {
         self.library
             .iter()
             .find(|pack| pack.number == number)
-            .map_or_else(|| format!("资源包 {number}"), |pack| pack.title.clone())
+            .map_or_else(|| format!("第 {number} 章"), |pack| pack.title.clone())
     }
 }
 
@@ -1410,7 +1655,6 @@ mod tests {
             title: format!("第{number}章"),
             minutes,
             bytes,
-            files: 100,
             scenes: 10,
             dialogues: 100,
             installed,
@@ -1428,6 +1672,7 @@ mod tests {
             chunks_done: 0,
             chunks_total: 10,
             speed_kbps: speed,
+            average_speed_kbps: speed,
             rtt_ms: 40,
             retries: 0,
             resumed: false,
@@ -1458,16 +1703,21 @@ mod tests {
             "等待过期 / 握手后长时间静默之后按钮必须放回来，否则用户点什么都动不了"
         );
 
-        // ready 后整个活跃传输期间设置都不可改，断点与当前会话必须保持同一布局。
+        // 握手完成后的数据阶段仍在传：推送页要挡住重复同步，设置页也要禁改模式/分片。
         let mut running = transfer(500, 1000, 12.0);
         running.ready = true;
         snapshot.transfer = Some(running);
-        assert!(snapshot.is_transferring(), "ready 后仍须锁定传输模式与分片");
-        let mut expired = transfer(500, 1000, 0.0);
-        expired.ready = true;
-        expired.stalled = true;
-        snapshot.transfer = Some(expired);
-        assert!(!snapshot.is_transferring(), "只有过期会话才允许重新设置");
+        assert!(
+            snapshot.is_transferring(),
+            "ready=true 的活跃数据阶段仍算在传"
+        );
+
+        // 已停滞的数据传输可以重来，但尚未过期的等待仍受保护。
+        let mut stopped = transfer(500, 1000, 12.0);
+        stopped.ready = true;
+        stopped.stalled = true;
+        snapshot.transfer = Some(stopped);
+        assert!(!snapshot.is_transferring(), "停滞后必须允许用户重来");
     }
 
     #[test]
@@ -1496,6 +1746,13 @@ mod tests {
         assert_eq!(transfer(0, 1024 * 100, 10.0).eta_seconds(), Some(10));
         // 传完了就没有 ETA。
         assert_eq!(transfer(1024 * 100, 1024 * 100, 10.0).eta_seconds(), None);
+    }
+
+    #[test]
+    fn eta_uses_transfer_average_instead_of_recent_speed() {
+        let mut transfer = transfer(1024 * 50, 1024 * 100, 80.0);
+        transfer.average_speed_kbps = 10.0;
+        assert_eq!(transfer.eta_seconds(), Some(5));
     }
 
     #[test]
@@ -1528,15 +1785,15 @@ mod tests {
     #[test]
     fn line_filter_keeps_only_matching_routes() {
         let mut first = pack(1, 1, 1, false);
-        first.title = "栞那线 · 本章资源".into();
+        first.title = "千岁线1·序章".into();
         let mut second = pack(2, 1, 1, false);
-        second.title = "夏目线 · 本章资源".into();
+        second.title = "玲线1·序章".into();
         let mut snapshot = Snapshot::default();
         snapshot.library = vec![first, second];
 
         snapshot.line_filter = None;
         assert_eq!(snapshot.filtered_library().len(), 2);
-        snapshot.line_filter = Some("夏目线".into());
+        snapshot.line_filter = Some("玲线".into());
         let filtered = snapshot.filtered_library();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].number, 2);
@@ -1547,10 +1804,7 @@ mod tests {
         let mut view = pack(1, 1_572_864, 95, false);
         // 「阅读」字样必须有：不然「约 54 分钟」会被当成推送耗时（真有人这么误解过）。
         assert_eq!(view.minutes_label(), "阅读约 1 小时 35 分");
-        assert_eq!(
-            view.meta_line(),
-            "阅读约 1 小时 35 分 · 1.50 MB · 10 幕 · 100 句"
-        );
+        assert_eq!(view.meta_line(), "阅读约 1 小时 35 分 · 1.50 MB");
         assert!(view.minutes_label().starts_with("阅读"));
         view.minutes = 59;
         assert_eq!(view.minutes_label(), "阅读约 59 分钟");
@@ -1587,7 +1841,7 @@ mod tests {
         snapshot.device.alive = true;
         let (kind, text) = snapshot.next_step();
         assert_eq!(kind, StatusKind::Info);
-        assert!(text.contains("还有 1 个资源包没同步"), "{text}");
+        assert!(text.contains("还有 1 章没同步"), "{text}");
 
         // ⑤ 都装好了：手环记录里有它，章节行上的「已装」标记也跟着翻过来
         //    （`pending_count()` 读的是**章节自己的 `installed` 标记**，插件侧每次拍快照

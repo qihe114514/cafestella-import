@@ -55,25 +55,24 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cafestella-import"
-version = "3.3.10"
+version = "4.6.16"
 dependencies = [
  "base64",
  "cafestella-ui",
- "futures",
+ "futures-util",
  "getrandom",
  "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "wasip3",
- "wit-bindgen 0.57.1",
+ "wit-bindgen",
  "wstd",
  "zip",
 ]
 
 [[package]]
 name = "cafestella-ui"
-version = "3.2.1"
+version = "4.6.14"
 dependencies = [
  "base64",
  "serde_json",
@@ -676,16 +675,7 @@ version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
- "wit-bindgen 0.57.1",
-]
-
-[[package]]
-name = "wasip3"
-version = "0.9.0+wasi-0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d5749fdf69bb9400562eba50f8f25f5cd800ef4b74300038b6f99ae7409674"
-dependencies = [
- "wit-bindgen 0.62.0",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -746,15 +736,6 @@ dependencies = [
  "bitflags",
  "futures",
  "wit-bindgen-rust-macro",
-]
-
-[[package]]
-name = "wit-bindgen"
-version = "0.62.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53cb4b5556c3a791e86838ea287782bdafa704d55b0e68b5b81a3a16b9ea5f4b"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]

@@ -17,8 +17,9 @@
 //!    拼成完整的 JSON 文本再解析。**单片（`total == 1`）走的是同一条路，没有特例** ——
 //!    真实回包就是单片；一旦为单片写「直接读外层」的捷径，等存档涨到 9 KB 以上开始分片时
 //!    同样的 bug 会原样复发。
-//! 2. **本作协议合成夹具**（[`BAND_SAVES_FIXTURE`]）：字段形状与真实回包一致，
-//!    明确不是本作真机抓包。插件与手环侧共用同一份输入，真机验收另行执行。
+//! 2. **真实回包夹具**（[`BAND_SAVES_FIXTURE`]）：真机日志里抓下来的原文，**逐字节保留**。
+//!    插件侧的单测、预览 `demo()`、手环侧 `tests/save-sync.test.js` 全都用它当输入，
+//!    从此「两侧样本各编一份」这条路被物理堵死。
 //!
 //! 解析失败一律返回 `SaveError`（**可读的中文原因**），绝不 panic、绝不静默变 0 条：
 //! 静默失败正是这次 bug 难查的根源（见 `docs/插件开发注意事项.md`）。
@@ -27,8 +28,8 @@ use serde_json::Value;
 
 use crate::SaveError;
 
-/// 本作协议合成夹具。定义在 `fixture.rs`，不是本作真机抓包；
-/// 真实字段形状供插件单测与预览使用。
+/// 真机抓下来的回包原文（**逐字节保留**）。定义在 `fixture.rs`（由
+/// `tools/gen-band-fixture.mjs` 生成），这里重新导出给插件侧的单测与预览 `demo()` 用。
 pub use crate::fixture::BAND_SAVES_FIXTURE;
 
 /// 与 [`BAND_SAVES_FIXTURE`] **同一份**原文在仓库里的落点。
@@ -37,10 +38,7 @@ pub use crate::fixture::BAND_SAVES_FIXTURE;
 /// 那份测试正是要靠它验「手环发出去的信封能不能被插件解出来」。有一个单测
 /// （`fixture_matches_the_file_the_band_side_test_reads`）盯着两边逐字符一致。
 #[cfg(not(target_arch = "wasm32"))]
-pub const BAND_SAVES_FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../tests/fixtures/band-saves-data.json"
-);
+pub const BAND_SAVES_FIXTURE_PATH: &str = "../../../tests/fixtures/band-saves-data.json";
 
 /// 解包后的手环存档列表。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,7 +49,7 @@ pub struct BandSaves {
     pub slots: Vec<Value>,
     /// 里层 `slots` 字段（条数）。**只用于交叉核对**，界面一律以 `slots.len()` 为准。
     pub reported: Option<u64>,
-    /// 本机存档修订；旧手环缺失时回 0。
+    /// 本机写档修订号；旧版不回该字段时由解包层取 0。
     pub revision: u64,
     /// 解包过程中值得记一笔的事（目前只有「条数与数组长度不一致」）。
     /// 调用方负责写日志 —— 这里不依赖宿主的日志接口。
@@ -90,6 +88,13 @@ fn shard_text(shard: &Value, seq: u64) -> Result<String, SaveError> {
 /// 累积逻辑在插件侧（`lib.rs` 的 `SAVE_SHARDS`，按 `seq` 落位、`total`/`last` 判完），
 /// 这里只做「拼 + 解析 + 挑字段」，因此可以在宿主机上直接拿真机回包当夹具测。
 pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
+    band_envelope_for(shards, false)
+}
+
+pub fn band_envelope_for(
+    shards: &[Value],
+    revision_required: bool,
+) -> Result<BandSaves, SaveError> {
     if shards.is_empty() {
         return Err(SaveError::new("手环回包是空的：一片都没有收到"));
     }
@@ -97,7 +102,7 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         .get("total")
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
-        .unwrap_or(shards.len() as u64);
+        .ok_or_else(|| SaveError::new("手环回包缺少合法 total"))?;
     if (shards.len() as u64) < total {
         return Err(SaveError::new(format!(
             "手环回包还没收全：只收到 {} 片，应该有 {total} 片",
@@ -109,7 +114,21 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         let seq = shard
             .get("seq")
             .and_then(Value::as_u64)
-            .unwrap_or(index as u64);
+            .ok_or_else(|| SaveError::new(format!("手环回包缺少合法 seq（第 {index} 片）")))?;
+        let shard_total = shard
+            .get("total")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| SaveError::new(format!("手环回包缺少合法 total（第 {seq} 片）")))?;
+        let last = shard
+            .get("last")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| SaveError::new(format!("手环回包缺少合法 last（第 {seq} 片）")))?;
+        if shard_total != total || seq >= total || last != (seq + 1 == total) {
+            return Err(SaveError::new(format!(
+                "手环回包分片标记不一致（第 {seq} 片）"
+            )));
+        }
         text.push_str(&shard_text(shard, seq)?);
     }
     let value: Value = serde_json::from_str(&text).map_err(|error| {
@@ -126,12 +145,18 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         ))
     })?;
     let slots = match object.get("saves") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter(|item| item.is_object())
-            .cloned()
-            .collect(),
+        None | Some(Value::Null) => return Err(SaveError::new("手环存档回包缺少 saves 数组")),
+        Some(Value::Array(items)) => {
+            if let Some((index, item)) =
+                items.iter().enumerate().find(|(_, item)| !item.is_object())
+            {
+                return Err(SaveError::new(format!(
+                    "手环回包格式不对：saves[{index}] 应该是对象，实际是{}",
+                    json_kind(item)
+                )));
+            }
+            items.clone()
+        }
         Some(other) => {
             return Err(SaveError::new(format!(
                 "手环回包格式不对：saves 应该是数组，实际是{}",
@@ -140,6 +165,7 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         }
     };
     let auto_save = match object.get("autoSave") {
+        None if revision_required => return Err(SaveError::new("手环存档回包缺少 autoSave 字段")),
         None | Some(Value::Null) => None,
         Some(value) if value.is_object() => Some(value.clone()),
         Some(other) => {
@@ -149,6 +175,11 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
             )));
         }
     };
+    let revision = match object.get("revision") {
+        None if !revision_required => Some(0),
+        value => value.and_then(Value::as_u64),
+    }
+    .ok_or_else(|| SaveError::new("手环存档回包缺少合法 revision"))?;
     let reported = object.get("slots").and_then(Value::as_u64);
     let mut warnings = Vec::new();
     // 条数只作交叉核对：**数组长度优先**。手环侧 `slots` 是 `slots.length` 的快照，
@@ -168,7 +199,7 @@ pub fn band_envelope(shards: &[Value]) -> Result<BandSaves, SaveError> {
         auto_save,
         slots,
         reported,
-        revision: object.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        revision,
         warnings,
     })
 }
@@ -207,6 +238,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn revisioned_replies_require_a_complete_snapshot() {
+        let shard = |payload: Value| json!({"seq": 0, "total": 1, "last": true, "data": payload});
+        let legacy = json!({"autoSave": null, "saves": []});
+        assert!(band_envelope(&[shard(legacy.clone())]).is_ok());
+        assert!(band_envelope_for(&[shard(legacy.clone())], true).is_err());
+        for invalid in [Value::Null, json!(-1), json!("0"), json!(1.5)] {
+            let mut payload = legacy.clone();
+            payload["revision"] = invalid;
+            assert!(band_envelope_for(&[shard(payload)], true).is_err());
+        }
+        assert!(band_envelope_for(&[shard(json!({"saves": [], "revision": 0}))], true).is_err());
+        for revision in [0, 42] {
+            let mut payload = legacy.clone();
+            payload["revision"] = json!(revision);
+            assert_eq!(
+                band_envelope_for(&[shard(payload)], true).unwrap().revision,
+                revision
+            );
+        }
+    }
+
     /// 把真机回包原文解析成外层消息（插件在 `lib.rs` 里收到的就是它）。
     fn fixture_message() -> Value {
         serde_json::from_str(BAND_SAVES_FIXTURE).expect("真机回包夹具本身必须是合法 JSON")
@@ -237,7 +290,6 @@ mod tests {
         let saves = band_envelope(&[message]).expect("真机回包必须能解包");
         assert_eq!(saves.len(), 3, "手环上有 3 条手动存档");
         assert_eq!(saves.reported, Some(3), "slots=3 是数字（条数），不是数组");
-        assert_eq!(saves.revision, 0, "旧手环没有 revision 字段时回 0");
         assert!(
             saves.warnings.is_empty(),
             "真机回包两边一致，不该有 warning：{:?}",
@@ -275,14 +327,18 @@ mod tests {
     }
 
     #[test]
-    fn real_capture_marks_missing_pack_when_the_chapter_is_not_installed() {
-        // 同一份真机回包，只是手环上**没装**这一章 —— 界面要标「未安装」并禁用读档。
-        let saves = band_envelope(&[fixture_message()]).expect("真机回包必须能解包");
+    fn real_capture_marks_missing_pack_without_blocking_the_save() {
+        // 用真机存档结构验证未安装的个人线：只标“无图片”，读档仍然可用。
+        let mut saves = band_envelope(&[fixture_message()]).expect("真机回包必须能解包");
+        saves.auto_save.as_mut().expect("真机回包里有自动存档")["packId"] = json!("玲线2·初恋");
+        for slot in &mut saves.slots {
+            slot["packId"] = json!("玲线2·初恋");
+        }
         let rows = band_rows(&saves.auto_save, &saves.slots, &[]);
         assert_eq!(rows.len(), 4);
         assert!(
-            rows.iter().all(|row| row.missing && !row.readable()),
-            "一条都不该可读"
+            rows.iter().all(|row| row.missing && row.readable()),
+            "缺资源包不等于不能读档"
         );
     }
 
@@ -339,13 +395,13 @@ mod tests {
         assert!(reason.contains("还没收全"), "partial: {reason}");
 
         // 片里没有 data 字段：点名是第几片（这一片自己说自己有 1 片，绕过上面那条「没收全」）。
-        let missing_data = json!({ "seq": 1, "total": 1, "last": true });
+        let missing_data = json!({ "seq": 0, "total": 1, "last": true });
         let reason = band_envelope(&[missing_data])
             .unwrap_err()
             .message()
             .to_string();
         assert!(
-            reason.contains("第 1 片") && reason.contains("data"),
+            reason.contains("第 0 片") && reason.contains("data"),
             "missing_data: {reason}"
         );
 
@@ -369,6 +425,14 @@ mod tests {
         // saves 不是数组 → 报错（不是静默 0 条）。
         let wrong =
             json!({ "seq": 0, "total": 1, "last": true, "data": r#"{"saves":{},"slots":0}"# });
+        for payload in [
+            r#"{"saves":[{"savedAt":1},null]}"#,
+            r#"{"slots":0}"#,
+            r#"{"saves":null}"#,
+        ] {
+            let shard = json!({"seq": 0, "total": 1, "last": true, "data": payload});
+            assert!(band_envelope(&[shard]).is_err());
+        }
         let reason = band_envelope(&[wrong]).unwrap_err().message().to_string();
         assert!(
             reason.contains("saves 应该是数组") && reason.contains("对象"),

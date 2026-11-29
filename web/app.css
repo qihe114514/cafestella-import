@@ -2,7 +2,7 @@
   --bg:#161316; --surface:#211C20; --soft:#2C2529; --strong:#3A3136;
   --line:rgba(255,255,255,.07); --line-soft:rgba(255,255,255,.045);
   --text:#F5F0F2; --sub:#B8ACB2; --dim:#9A8D94;
-  --accent:#F27BA8; --accent-deep:#CB4B82;
+  --accent:#E59BB4; --accent-deep:#BE4E77;
   --ok:#8FBC9B; --warn:#D8AE6A; --bad:#D98A7C;
   --track:rgba(255,255,255,.08);
   --pad:16px; --nav-h:60px;
@@ -24,6 +24,10 @@ input,textarea{font:inherit;color:inherit;border:0;outline:none}
 /* ---------- 外壳 ---------- */
 #app{max-width:520px;margin:0 auto;min-height:100%;display:flex;flex-direction:column}
 #topbar{display:flex;align-items:center;gap:10px;padding:14px var(--pad) 12px;min-width:0}
+#topbar .exit-panel{width:30px;height:30px;display:grid;place-items:center;flex-shrink:0;border-radius:8px;background:var(--surface);color:var(--sub)}
+#topbar .exit-panel .ic{width:16px;height:16px}
+#topbar .exit-panel:hover,#topbar .exit-panel:focus-visible{background:var(--soft);color:var(--text)}
+#topbar .exit-panel:active{background:var(--strong)}
 #topbar .mark{width:30px;height:30px;border-radius:8px;flex-shrink:0}
 #topbar .name{font-size:16px;font-weight:600;letter-spacing:.2px;flex-shrink:0}
 /* 设备名是**唯一**允许被压缩的那一项：它最长、又最不重要。
@@ -41,6 +45,8 @@ body.busy .page{opacity:.92}
 
 /* 传输状态区：外壳，切页不重建、不动画 */
 #transfer{margin:0 var(--pad) 4px;min-height:30px}
+#band-recovery{margin:0 var(--pad) 8px;padding:10px 15px;background:var(--surface);border-radius:14px;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+#band-recovery strong{display:block;color:var(--warn);font-weight:600}
 #transfer .idle{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);padding:6px 2px 10px}
 #transfer .idle .ic{width:14px;height:14px}
 #transfer .box{background:var(--surface);border-radius:14px;padding:13px 15px}
@@ -53,6 +59,16 @@ body.busy .page{opacity:.92}
 #transfer.held .bar>i{background:var(--warn)}
 #transfer .t-meta{display:flex;justify-content:space-between;font-size:12px;color:var(--dim)}
 #transfer .t-ops{display:flex;gap:8px;margin-top:11px}
+#initial-sync{margin:0 var(--pad) 8px}
+#initial-sync[hidden]{display:none}
+.initial-sync-box{padding:11px 14px 10px;background:var(--surface);border-radius:12px}
+.initial-sync-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;font-weight:500}
+.initial-sync-head .num{color:var(--accent);flex-shrink:0}
+.initial-sync-bar{height:4px;margin:8px 0 6px;overflow:hidden;border-radius:2px;background:var(--track)}
+.initial-sync-bar i{display:block;height:100%;border-radius:2px;background:var(--accent);transition:width .25s ease}
+.initial-sync-current{font-size:11.5px;color:var(--dim);line-height:1.5}
+.sync-spinner{display:inline-block;width:14px;height:14px;flex-shrink:0;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite;vertical-align:-2px}
+.initial-sync-action{gap:8px}
 
 #view{flex:1;min-width:0;padding:6px var(--pad) calc(var(--nav-h) + 24px + env(safe-area-inset-bottom))}
 /* 固定布局纪律：所有可能变长的文本都要能收窄、断行，不许把同行按钮挤出屏幕。
@@ -117,7 +133,7 @@ body.busy .page{opacity:.92}
 .stat-lead .v{animation:rise .45s var(--ease) both}
 
 @media (prefers-reduced-motion:reduce){
-  .page,.page>*,.day .b>i,.stat-lead .v{animation:none!important}
+  .page,.page>*,.day .b>i,.stat-lead .v,.sync-spinner{animation:none!important}
   .btn:active,.ibtn:active,.chip:active{transform:none}
 }
 
@@ -144,8 +160,7 @@ body.busy .page{opacity:.92}
 .tag{display:inline-block;flex-shrink:0;font-size:11px;font-weight:500;padding:2px 7px;border-radius:6px;line-height:1.5;white-space:nowrap;background:var(--soft);color:var(--sub)}
 .tag.ok{color:var(--ok)} .tag.warn{color:var(--warn)} .tag.acc{color:var(--accent)} .tag.bad{color:var(--bad)}
 .foot-note{font-size:12px;color:var(--dim);line-height:1.85;margin-top:18px;text-align:center;letter-spacing:.01em}
-.notice{font-size:12.5px;line-height:1.7;padding:10px 13px;border-radius:10px;margin-bottom:10px;background:var(--surface);color:var(--text)}
-.notice.good{background:rgba(143,188,155,.12);color:var(--ok)}
+.notice{font-size:12.5px;line-height:1.7;padding:10px 13px;border-radius:10px;margin-bottom:10px}
 .notice.bad{background:rgba(217,138,124,.12);color:var(--bad)}
 .notice.warn{background:rgba(216,174,106,.12);color:var(--warn)}
 .empty{padding:30px 0;text-align:center;color:var(--dim);font-size:13px}

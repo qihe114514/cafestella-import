@@ -12,9 +12,7 @@
 //!    所以凡是走逃生舱的属性都只是装饰：布局与观感不能依赖它
 //!    —— 底色必须给 `bg()`，别无他法（按钮与面板现在都只是「实色底 + 圆角」）。
 
-use astrobox_ng_wit::astrobox::psys_host_v4::ui::{
-    self, Element, ElementType, Event, FlexDirection,
-};
+use super::wit::astrobox::psys_host_v4::ui::{self, Element, ElementType, Event, FlexDirection};
 use cafestella_ui::{Node, Tag};
 
 /// 渲染一页。

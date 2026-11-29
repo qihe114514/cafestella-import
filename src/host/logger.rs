@@ -76,7 +76,7 @@ pub fn ingest(chunk: &str) {
 }
 
 fn push_line(store: &mut LogStore, line: &str) {
-    let text = line.trim_start_matches("[Cafestella Import] ").trim();
+    let text = line.trim_start_matches("[CafeStella Import] ").trim();
     if text.is_empty() {
         return;
     }
@@ -101,7 +101,7 @@ struct Sink;
 impl Write for Sink {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"[Cafestella Import] ");
+        let _ = stdout.write_all(b"[CafeStella Import] ");
         stdout.write_all(buffer)?;
         ingest(&String::from_utf8_lossy(buffer));
         Ok(buffer.len())
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn strips_own_prefix_and_ignores_blank_lines() {
         clear();
-        ingest("[Cafestella Import]  INFO 有前缀\n\n   \n");
+        ingest("[CafeStella Import]  INFO 有前缀\n\n   \n");
         let lines = snapshot();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "INFO 有前缀");

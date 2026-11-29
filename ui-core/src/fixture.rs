@@ -1,7 +1,28 @@
-//! 本作协议合成夹具：字段形状与 stella.saves.data 的真实回包一致。
+//! 两侧共用的**真机回包夹具** —— 由 `tools/gen-band-fixture.mjs` 生成，别手改。
 //!
-//! 这不是本作真机抓包；真机账号、蓝牙与写回验收不能以它替代。
-//! 使用真实的本作资源包 ID，验证双层 JSON 解包、槽位展示与未安装徽章。
+//! 为什么要单独一个文件：2026-09 的真机回归（插件界面永远 0 条）根因是
+//! **两侧各自编样本**，谁都没拿真实回包当夹具。现在原文只写一次
+//! （`tools/gen-band-fixture.mjs` 里的 `CAPTURED_DATA`），生成的字符串同时喂给：
+//!
+//! * 插件侧单测与预览 `demo()`（本文件）；
+//! * 手环侧 `tests/save-sync.test.js`（`tests/fixtures/band-saves-data.json`）。
+//!
+//! 两份生成物逐字节一致，另外有单测盯着（见 `saves.rs` 的
+//! `fixture_matches_the_file_the_band_side_test_reads`）。
+//! **要改就先重新抓一份真机日志**，然后跑 `node tools/gen-band-fixture.mjs`。
+
+/// 手环回给插件的 `stella.saves.data` 原文（`data.str` 那一层），**逐字节保留**。
+///
+/// 三层结构，缺一不可：
+///
+/// ```text
+/// 外层（分片信封）  { "type", "requestId", "seq", "total", "last", "data" }
+///   └─ data 是**字符串**，内容是一份完整的 JSON 文本（要再 parse 一次）
+///        └─ 里层（载荷） { "autoSave": 对象|null, "slots": 条数(数字), "saves": [存档对象…] }
+/// ```
+///
+/// ⚠️ 旧实现直接从**外层**读 `saves` / `autoSave` / `slots`，于是永远读到 0 条 ——
+/// 这份夹具就是那次事故的证据。
 pub const BAND_SAVES_FIXTURE: &str = r#"{
   "type": "stella.saves.data",
   "requestId": "saves-cafestella-fixture",

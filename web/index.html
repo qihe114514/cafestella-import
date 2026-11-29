@@ -4,17 +4,20 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#161316">
-<title>星光咖啡馆 · 导入器</title>
+<title>星光咖啡馆与死神之蝶 · 导入器</title>
 <link rel="icon" href="/icon.png">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <div id="app">
   <div id="topbar">
+    <button id="exit-panel" class="exit-panel" type="button" aria-label="退出 Web 面板" title="退出 Web 面板" onclick="exitPanel()"></button>
     <img class="mark" src="/icon.png" alt="">
-    <h1 class="name">星光咖啡馆</h1>
+    <h1 class="name">星光咖啡馆与死神之蝶</h1>
     <span class="dev" id="dev"><i class="dot"></i><span id="dev-name">未连接</span></span>
   </div>
+  <div id="initial-sync" hidden></div>
+  <div id="band-recovery" role="status" hidden><strong></strong><span></span></div>
   <div id="transfer"></div>
   <div id="view"></div>
   <nav id="navbar"></nav>

@@ -9,11 +9,20 @@
 // `start_save_export` / `start_save_import`）本身就是 async，直接在事件链上 await。
 // 剪贴板不弹窗口、不等点击，所以不会重演 Dialog 卡死分发器的问题。
 //
+// `astrobox-ng-wit` 0.2.2 的 `astrobox-psys-host.wit`（第 25-28 行）原文：
+//
+// ```wit
+// interface clipboard {
+//     read-text: func() -> future<result<string>>;
+//     write-text: func(text: string) -> future<result>;
+// }
+// ```
+//
 // 也就是说：读回的是 `result<string>`，写只回一个 `result`（没有内容），两边失败都是 `Err`，
 // 但 WIT 里**没有携带错误细节** —— 所以失败时只能把「宿主返回了错误」这句话交给界面，
 // 真机证据（日志行）才是下一步判断权限的唯一依据。
 
-use astrobox_ng_wit::astrobox::psys_host_v4::clipboard;
+use super::wit::astrobox::psys_host_v4::clipboard;
 
 use crate::saves::SaveError;
 

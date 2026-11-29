@@ -25,6 +25,8 @@ pub enum RequestKind {
     SavePut,
     SaveDelete,
     SaveActivate,
+    /// 让手环把玩家此刻的游戏进度交出来，供插件写入手动槽。
+    SaveCapture,
     /// 「阅读统计」：`stella.stats.list` → `stella.stats.data`。
     ///
     /// 归在**轻量类**：手环端只是把那张按天的表 JSON 化再回包（几十天、几 KB 级），
@@ -45,6 +47,7 @@ impl RequestKind {
             RequestKind::SavePut => "写入存档",
             RequestKind::SaveDelete => "删除存档",
             RequestKind::SaveActivate => "读档（设为继续阅读）",
+            RequestKind::SaveCapture => "读取存档当前进度",
             RequestKind::StatsList => "读取阅读统计",
         }
     }
@@ -61,12 +64,27 @@ impl RequestKind {
                 | RequestKind::SavePut
                 | RequestKind::SaveDelete
                 | RequestKind::SaveActivate
+                | RequestKind::SaveCapture
         )
+    }
+
+    /// 手环端要不要**读 storage** 才能回包。
+    ///
+    /// 与 [`is_saves`](Self::is_saves) 分开：那个决定「失败时怎么归因」（存档通道 vs 其它），
+    /// 这个只决定「等多久合理」。阅读统计虽然是另一条能力，但手环端
+    /// `reading-stats.payload()` 同样要摸 `@system.storage`，长尾和存档是一档的。
+    ///
+    /// 真机证据（2026-10-31 17:14）：三条 `stella.stats.list` 在 33.3 / 36.3 / 39.5 秒
+    /// 依次发出，回包在 **52.96 秒一次性涌到** —— 手环当时正忙，整整迟了 13 秒。
+    /// 按轻量档（1 秒 ×3）等，三次机会在 42 秒就全部用完，13 秒后到的**完全正确的数据**
+    /// 只能被当成「旧请求」丢掉。这不是回包有病，是超时窗口对它太小。
+    pub fn reads_storage(self) -> bool {
+        self.is_saves() || matches!(self, RequestKind::StatsList)
     }
 
     /// 首包超时：第一次发出去之后等多久算「没回来」。
     pub fn timeout_ms(self) -> u64 {
-        if self.is_saves() {
+        if self.reads_storage() {
             SAVES_TIMEOUT_MS
         } else {
             QUICK_TIMEOUT_MS
@@ -75,7 +93,7 @@ impl RequestKind {
 
     /// 一次请求最多发几次（含第一次）。
     pub fn max_attempts(self) -> u8 {
-        if self.is_saves() {
+        if self.reads_storage() {
             SAVES_ATTEMPTS
         } else {
             QUICK_ATTEMPTS
@@ -131,7 +149,34 @@ const SAVES_ATTEMPTS: u8 = 3;
 /// （用现成的 timer 机制，不新造机制）。
 pub const FOLLOWUP_DELAY_MS: u64 = 200;
 
+/// 请求槽忙的时候，刷新请求最多等几次再放弃。
+///
+/// 旧实现是**直接丢弃**：`dispatch_request` 看到 `busy` 就把这次的请求扔掉，
+/// 但调用方（存档页 / 统计页 / 刷新按钮）已经把 `busy` 置上、状态行也写了
+/// 「正在读取…」。用户看到的是「一直查不到」，而实际上这一次请求从未发出。
+/// 现在改成排进 `refresh_queue`，由现有的 `refresh-next` 定时器在槽位空出来后补发；
+/// 次数上限只防病态循环，正常路径一次就能发出。
+pub const REFRESH_RETRY_LIMIT: u8 = 4;
+
+/// 存档页刷新时要不要补一次章节目录。
+///
+/// 目录已经有权威答案（本次会话收到过 `pack.list` 回包）就不补：存档页的「未安装」
+/// 徽章只依赖**已安装列表**，而它变化只在传输/删除之后，那些路径都会自己刷新目录。
+/// 目录还没答案（首次连接、上次目录请求失败）才补，保证徽章不会因为缺目录而全变灰。
+pub fn need_catalog_refresh(catalog_answered: bool, library_error: &str) -> bool {
+    !catalog_answered || !library_error.is_empty()
+}
+
 // ------------------------------------------------------------------ 单坑位
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn save_request_id(prefix: &str, now: u128) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{now}-{sequence}")
+}
 
 /// 一个已经发出去、正等着回包的请求。
 #[derive(Clone)]
@@ -214,6 +259,27 @@ impl Slot {
         }
     }
 
+    /// Clear a reply only when its id, kind, and connection session still own the slot.
+    pub fn clear_if_matches_request(&mut self, id: &str, kind: RequestKind, session: u64) -> bool {
+        if self.current.as_ref().is_some_and(|request| {
+            request.id == id && request.kind == kind && request.session == session
+        }) {
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn claim_saves_error(&mut self, id: &str, session: u64) -> Option<RequestKind> {
+        let request = self.current.as_ref()?;
+        let kind = request.kind;
+        if !kind.is_saves() || !self.clear_if_matches_request(id, kind, session) {
+            return None;
+        }
+        Some(kind)
+    }
+
     /// 某个请求的定时器到点了。**id 不匹配就是别人的定时器**，什么都不做。
     pub fn on_timeout(&mut self, id: &str) -> TimeoutAction {
         let Some(request) = self.current.as_mut() else {
@@ -240,6 +306,36 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_requests_in_the_same_millisecond_have_distinct_owners() {
+        let old = save_request_id("saves", 123);
+        let current = save_request_id("saves", 123);
+        assert_ne!(old, current);
+        let mut slot = Slot::idle();
+        slot.arm(pending(RequestKind::SaveList, &current));
+        assert_eq!(slot.claim_saves_error(&old, 1), None);
+        assert_eq!(
+            slot.claim_saves_error(&current, 1),
+            Some(RequestKind::SaveList)
+        );
+    }
+
+    #[test]
+    fn save_error_does_not_claim_unrelated_or_newer_requests() {
+        let mut slot = Slot::idle();
+        slot.arm(pending(RequestKind::StatsList, "stats"));
+        assert_eq!(slot.claim_saves_error("stats", 1), None);
+        assert!(slot.busy());
+        slot.arm(pending(RequestKind::SaveList, "new-cloud-read"));
+        assert_eq!(slot.claim_saves_error("old-local-write", 1), None);
+        assert_eq!(slot.claim_saves_error("new-cloud-read", 2), None);
+        assert_eq!(
+            slot.claim_saves_error("new-cloud-read", 1),
+            Some(RequestKind::SaveList)
+        );
+        assert!(!slot.busy());
+    }
 
     fn pending(kind: RequestKind, id: &str) -> PendingRequest {
         PendingRequest {
@@ -268,6 +364,7 @@ mod tests {
             RequestKind::SavePut,
             RequestKind::SaveDelete,
             RequestKind::SaveActivate,
+            RequestKind::SaveCapture,
             RequestKind::StatsList,
         ];
         for kind in all {
@@ -319,6 +416,7 @@ mod tests {
             RequestKind::SavePut,
             RequestKind::SaveDelete,
             RequestKind::SaveActivate,
+            RequestKind::SaveCapture,
         ] {
             assert!(kind.is_saves(), "{kind:?} 属于存档通道");
             assert_eq!(kind.timeout_ms(), SAVES_TIMEOUT_MS, "{kind:?}");
@@ -334,7 +432,6 @@ mod tests {
             RequestKind::Delete,
             RequestKind::ClearCache,
             RequestKind::Ping,
-            RequestKind::StatsList,
         ] {
             assert!(!kind.is_saves(), "{kind:?} 不是存档通道");
             assert_eq!(kind.timeout_ms(), QUICK_TIMEOUT_MS, "{kind:?}");
@@ -353,6 +450,33 @@ mod tests {
         );
     }
 
+    /// 阅读统计**不是**存档通道（失败归因不同），但它要读 storage，
+    /// 所以超时必须和存档同档 —— 真机 2026-10-31 17:14 那三条 `stats-*`
+    /// 在 33/36/39 秒发出、52 秒才一起回来，按轻量档等必然把正确的数据丢掉。
+    #[test]
+    fn 阅读统计要读存储所以等存档那一档() {
+        assert!(
+            !RequestKind::StatsList.is_saves(),
+            "统计不是存档通道：失败时不能说成存档不可用"
+        );
+        assert!(
+            RequestKind::StatsList.reads_storage(),
+            "统计也要读 @system.storage"
+        );
+        assert_eq!(RequestKind::StatsList.timeout_ms(), SAVES_TIMEOUT_MS);
+        assert_eq!(RequestKind::StatsList.max_attempts(), SAVES_ATTEMPTS);
+        // 反向：不读存储的那几条不该被顺手放宽。
+        for kind in [
+            RequestKind::Pending,
+            RequestKind::PackList,
+            RequestKind::Delete,
+            RequestKind::ClearCache,
+            RequestKind::Ping,
+        ] {
+            assert!(!kind.reads_storage(), "{kind:?} 不读存储，不该沿用宽窗口");
+        }
+    }
+
     /// 「紧跟一条回包之后」的延迟必须是正数：0 就等于还在消息回调里重入发送，
     /// 那正是实测丢了 61.5% 的那种发法。
     #[test]
@@ -365,6 +489,24 @@ mod tests {
             FOLLOWUP_DELAY_MS < QUICK_TIMEOUT_MS,
             "顺手续拉的延迟要远小于首包超时，不然白等"
         );
+    }
+
+    /// 刷新不能因为槽位忙就静默丢弃：要有明确的补发次数上限。
+    #[test]
+    fn 刷新排队有上限且不会无限循环() {
+        assert!(REFRESH_RETRY_LIMIT >= 2, "至少给一次补发机会");
+        assert!(
+            REFRESH_RETRY_LIMIT <= 8,
+            "上限别太大，否则用户会一直停在查询中"
+        );
+    }
+
+    /// 目录已经有权威答案时，存档页刷新只读存档；目录缺失/失败时才补拉。
+    #[test]
+    fn 存档刷新只在目录缺失时补拉目录() {
+        assert!(!need_catalog_refresh(true, ""), "目录已答且无错：不补拉");
+        assert!(need_catalog_refresh(false, ""), "目录还没答：必须补拉");
+        assert!(need_catalog_refresh(true, "读取失败"), "上次目录失败：重试");
     }
 
     /// ② 迟到的回包仍按 id 匹配：**不匹配就不算销账，也绝不误判成超时**。
@@ -383,6 +525,38 @@ mod tests {
         assert!(!slot.busy());
         // 销账之后正主的定时器再响也只是空转（延迟的回包已经把请求结束了）。
         assert_eq!(slot.on_timeout("packs-1"), TimeoutAction::Ignore);
+    }
+
+    #[test]
+    fn duplicate_pack_list_reply_does_not_clear_inflight_save_list_or_settle_refresh() {
+        let mut slot = Slot::idle();
+        slot.arm(pending(RequestKind::SaveList, "saves-2"));
+        let mut settled_steps = 1;
+
+        let accepted = slot.clear_if_matches_request("packs-1", RequestKind::PackList, 1);
+        if accepted {
+            settled_steps += 1;
+        }
+
+        assert!(!accepted, "旧的目录回包不能命中当前存档请求");
+        assert_eq!(settled_steps, 1, "忽略旧回包时不得推进刷新进度");
+        assert_eq!(
+            slot.get().map(|request| request.kind),
+            Some(RequestKind::SaveList)
+        );
+        assert_eq!(slot.on_timeout("packs-1"), TimeoutAction::Ignore);
+        assert!(slot.clear_if_matches_request("saves-2", RequestKind::SaveList, 1));
+    }
+
+    #[test]
+    fn pack_list_reply_must_match_kind_and_session() {
+        let mut slot = Slot::idle();
+        slot.arm(pending(RequestKind::PackList, "packs-1"));
+
+        assert!(!slot.clear_if_matches_request("packs-1", RequestKind::SaveList, 1));
+        assert!(!slot.clear_if_matches_request("packs-1", RequestKind::PackList, 2));
+        assert!(slot.busy());
+        assert!(slot.clear_if_matches_request("packs-1", RequestKind::PackList, 1));
     }
 
     /// 被后来的请求顶掉的那个：既不重发也不报超时（这就是单坑位的历史行为，

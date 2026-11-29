@@ -18,6 +18,7 @@ fn page_name(page: Page) -> &'static str {
         Page::Push => "push",
         Page::Saves => "saves",
         Page::Stats => "stats",
+        Page::Account => "account",
         Page::Settings => "settings",
     }
 }
@@ -69,6 +70,22 @@ fn device_json(d: &DeviceView) -> Value {
     })
 }
 
+fn pack_line(title: &str) -> &'static str {
+    if title.starts_with("共通") {
+        "共通线"
+    } else if title.starts_with("千岁") {
+        "千岁线"
+    } else if title.starts_with("玲") {
+        "玲线"
+    } else if title.starts_with("结灯") {
+        "结灯线"
+    } else if title.starts_with("番外") {
+        "番外"
+    } else {
+        "资源"
+    }
+}
+
 fn pack_json(p: &PackView) -> Value {
     json!({
         "number": p.number,
@@ -76,12 +93,12 @@ fn pack_json(p: &PackView) -> Value {
         "title": p.title,
         "minutes": p.minutes,
         "bytes": p.bytes,
-        "files": p.files,
         "scenes": p.scenes,
         "dialogues": p.dialogues,
         "installed": p.installed,
         "queued": p.queued,
         "active": p.active,
+        "line": pack_line(&p.title),
     })
 }
 
@@ -145,23 +162,41 @@ pub fn snapshot_json(s: &Snapshot) -> Value {
         "stage": stage_name(s.stage),
         "error": s.error.as_ref().map(|e| json!({ "code": e.code.label(), "detail": e.detail })),
         "device": device_json(&s.device),
+        "devices": s.devices.iter().map(|item| json!({
+            "name": item.name,
+            "addr": item.addr,
+            "connected": item.connected,
+            "alive": item.alive,
+        })).collect::<Vec<_>>(),
+        "selectedDevice": s.selected_device,
         "library": s.library.iter().map(pack_json).collect::<Vec<_>>(),
         "libraryError": s.library_error,
         "installed": s.installed.iter().map(installed_json).collect::<Vec<_>>(),
         "installedBroken": s.installed_broken,
         "transfer": s.transfer.as_ref().map(transfer_json),
-        "verifyingInstall": s.verifying_install,
+        "bandRecoveryTitle": s.transfer_recovery_hint.then_some(cafestella_ui::BAND_RECOVERY_TITLE),
+        "bandRecoveryHint": s.transfer_recovery_hint.then_some(cafestella_ui::BAND_RECOVERY_HINT),
         "resume": s.resume.as_ref().map(resume_json),
         "resumeChecking": s.resume_checking,
+        "initialSync": s.initial_sync.as_ref().map(|progress| json!({
+            "completed": progress.completed,
+            "total": progress.total,
+            "current": progress.current,
+        })),
+        "savesCached": s.saves_cached,
+        "statsCached": s.stats_cached,
         "cacheBytes": s.cache_bytes,
         "cacheFiles": s.cache_files,
         "chunkBytes": s.chunk_bytes,
         "transferMode": mode_name(s.transfer_mode),
         "turboBlocked": s.turbo_blocked,
-        "queue": s.queue,
+        "catalogReady": s.catalog_ready,
+        "verifyingPack": s.verifying_pack,
+        "verifyMissing": s.verify_missing,
+        "restartPack": s.restart_pack,
         "status": s.status,
         "statusKind": status_kind(s.status_kind),
-        "autoLaunch": s.auto_launch,
+        "lineFilter": s.line_filter,
         // 存档原始对象（自动 + 手动槽），前端按现状渲染徽章，派生判定不缓存。
         "saveAuto": s.save_auto,
         "saveSlots": s.save_slots,
@@ -179,15 +214,33 @@ pub fn snapshot_json(s: &Snapshot) -> Value {
         "saveImport": s.save_import.as_ref().map(|i| json!({
             "incoming": i.incoming, "duplicates": i.duplicates, "existing": i.existing,
         })),
+        "pendingCurrentSave": s.pending_current_save.as_ref().map(|save| json!({
+            "slot": save.slot,
+            "chapter": save.chapter,
+            "scene": save.scene,
+            "sceneLabel": save.scene_label(),
+            "savedAt": save.saved_at,
+            "timeLabel": save.time_label(),
+            "packId": save.pack_id,
+            "packScene": save.pack_scene,
+            "missing": save.missing,
+            "conflict": save.conflict,
+        })),
         // 云存档 / 账号
         "cloudPhase": s.cloud_phase,
         "cloudDetail": s.cloud_detail,
         "cloudMigrationPending": s.cloud_migration_pending,
-        "cloudMigrationReady": s.cloud_migration_ready,
+        "cloudQqName": s.cloud_qq_name,
         "cloudAccountName": s.cloud_account_name,
         "cloudQq": s.cloud_qq,
         "cloudCode": s.cloud_code,
         "cloudExpiresAt": s.cloud_expires_at,
+        "accountAuth": s.account_auth,
+        // 官网与更新检查
+        "website": s.website,
+        "updateLatest": s.update_latest,
+        "updateAvailable": s.update_available,
+        "updateStatus": s.update_status,
         // 统计
         "stats": s.stats.as_ref().map(stats_json),
         "statsError": s.stats_error,

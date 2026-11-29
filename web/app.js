@@ -30,12 +30,16 @@ const ICON_PATHS = {
   'chevron-right':'<path d="m9 18 6-6-6-6"/>',
   'chevron-down':'<path d="m6 9 6 6 6-6"/>',
   'external-link':'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6"/>',
+  'x':'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
 };
 function icon(n, c){ return `<span class="ic ${c||''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">${ICON_PATHS[n]||''}</svg></span>`; }
 
 // ---------- 工具 ----------
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const panelToken = location.hash.slice(1);
+if (panelToken) history.replaceState(null, '', location.pathname + location.search);
+$('#exit-panel').innerHTML = icon('x');
 /* 往 HTML 属性里的 `onclick="f(...)"` 塞字符串参数时用它，别用 `'${esc(x)}'`。
  * 章节标题来自章节包，里面一旦出现单引号或反斜杠，`onclick="…'it's'…"` 就是语法错误 ——
  * 按钮当场失效，控制台只留一句看不懂的 SyntaxError。`JSON.stringify` 给出的双引号
@@ -68,9 +72,12 @@ function copyText(text){
   else fallbackCopy(text, done);
 }
 
-// The fragment is never sent in HTTP requests. Keep the token only in memory.
-const panelToken = location.hash.slice(1);
-try { history.replaceState(null, '', location.pathname); } catch (_) {}
+async function exitPanel(){
+  try {
+    const r = await fetch('/api/close', { method:'POST', headers:{'X-Stella-Panel':'1','X-Stella-Token':panelToken} });
+    if (!r.ok) toast('退出面板失败');
+  } catch(e){ toast('退出面板失败：连接中断'); }
+}
 
 // ---------- 状态 ----------
 // 后端快照（唯一业务真相来源）。初值是一份「正在连接」的空壳。
@@ -83,7 +90,7 @@ let actionPending = false;
 
 async function fetchState(){
   try {
-    const r = await fetch('/api/state', { cache: 'no-store', headers: { 'X-Stella-Token': panelToken } });
+    const r = await fetch('/api/state', { cache: 'no-store', headers:{'X-Stella-Token':panelToken} });
     if (!r.ok) {
       if (r.status === 403) $('#view').textContent = '面板凭证已失效，请在插件中重新打开控制面板。';
       return;
@@ -121,7 +128,7 @@ function act(actionStr, opts){
     try {
       const r = await fetch('/api/action', {
         method: 'POST',
-        headers: { 'X-Stella-Panel': '1', 'X-Stella-Token': panelToken },
+        headers: { 'X-Stella-Panel':'1', 'X-Stella-Token':panelToken },
         body: actionStr,
       });
       if (!r.ok) { const t = await r.text(); toast(t || '操作失败'); }
@@ -181,11 +188,42 @@ function renderDevice(){
   const dev = $('#dev');
   $('#dev-name').textContent = name;
   dev.classList.toggle('off', !d?.connected);
-  dev.setAttribute('role', 'status');
-  dev.setAttribute('aria-label', name);
+  // 多设备：右上角从文字变成选择器。只有一个设备时保持静态文字，
+  // 不为了“可能多设备”牺牲最常见场景的清晰度。
+  const multi = devices.length > 1;
+  dev.classList.toggle('multi', multi);
+  dev.onclick = multi ? openDeviceSheet : null;
+  dev.setAttribute('role', multi ? 'button' : 'status');
+  dev.setAttribute('aria-label', multi ? `选择手环，当前 ${name}` : name);
+}
+
+function openDeviceSheet(){
+  const devices = S?.devices || [];
+  const rows = devices.map((item,index) => {
+    const on = item.addr === S?.selectedDevice;
+    return `<button class="dev-option ${on?'on':''}" onclick="closeSheet();act('device:${index}')">
+      <span class="dev-option-name">${esc(item.name)}</span>
+      <span class="dev-option-meta num">${item.connected ? '在线' : '未连接'}${on?' · 当前':''}</span>
+    </button>`;
+  }).join('');
+  openSheet(`<h3>选择手环</h3><p>AstroBox 当前检测到 ${devices.length} 台在线设备。切换后会重新建立回包通道。</p>
+    <div class="dev-list">${rows}</div>
+    <div class="ops"><button class="btn ghost" onclick="closeSheet();act('devices-refresh')">重新扫描</button>
+    <button class="btn ghost" onclick="closeSheet()">取消</button></div>`);
 }
 
 // 传输状态区（外壳，稳定）
+function renderBandRecovery(){
+  const el = $('#band-recovery');
+  const hint = S?.bandRecoveryHint || '';
+  const text = el.querySelector('span');
+  el.hidden = !hint;
+  if (text.textContent !== hint) {
+    el.querySelector('strong').textContent = S?.bandRecoveryTitle || '';
+    text.textContent = hint;
+  }
+}
+
 function renderTransfer(){
   const el = $('#transfer');
   const t = S?.transfer, resume = S?.resume;
@@ -193,7 +231,7 @@ function renderTransfer(){
   if (t) {
     const held = t.stalled;
     el.innerHTML = `<div class="box">
-      <div class="t-row"><span class="t-name">${esc(t.chapter)}${S.queue?.length?` <span class="tag">队列 +${S.queue.length}</span>`:''}</span><span class="t-pct num">${t.percent}%</span></div>
+      <div class="t-row"><span class="t-name">${esc(t.chapter)}</span><span class="t-pct num">${t.percent}%</span></div>
       <div class="bar"><i style="width:${t.percent}%"></i></div>
       <div class="t-meta"><span class="num">${esc(t.speedLabel||'—')} · 剩余 ${esc(t.etaLabel||'—')}</span><span class="num">${fmtSize(t.received)} / ${fmtSize(t.total)}</span></div>
       ${held?`<div class="t-ops"><button class="btn sm" onclick="act('resume')">${icon('play')}继续</button></div>`:''}
@@ -202,7 +240,7 @@ function renderTransfer(){
     el.innerHTML = `<div class="box">
       <div class="t-row"><span class="t-name">断点待续 · ${esc(resume.chapter)}</span><span class="t-pct num">${resume.percent}%</span></div>
       <div class="bar"><i style="width:${resume.percent}%"></i></div>
-      <div class="t-ops"><button class="btn sm" onclick="act('resume')">${icon('play')}继续传输</button></div>
+      <div class="t-ops"><button class="btn sm" onclick="act('resume')">${icon('play')}${S.restartPack === resume.packId ? '从头推送' : '继续传输'}</button></div>
     </div>`;
   } else if (S?.resumeChecking) {
     el.innerHTML = `<div class="idle">${icon('refresh-cw')}<span>正在查询手环上的断点…</span></div>`;
@@ -212,46 +250,74 @@ function renderTransfer(){
   }
 }
 
+function renderInitialSync(){
+  const el = $('#initial-sync');
+  const p = S?.initialSync;
+  const active = !!p && p.total > 0;
+  el.hidden = !active;
+  if (!active) {
+    el.innerHTML = '';
+    return;
+  }
+  const percent = Math.min(100, Math.floor(p.completed * 100 / p.total));
+  el.innerHTML = `<div class="initial-sync-box" role="status" aria-live="polite">
+    <div class="initial-sync-head"><span>正在读取手环数据</span><span class="num">${p.completed}/${p.total}</span></div>
+    <div class="initial-sync-bar"><i style="width:${percent}%"></i></div>
+    <div class="initial-sync-current">${esc(p.current || '准备读取…')}</div>
+  </div>`;
+}
+
 function pushHTML(){
   const lib = S?.library || [];
-  const list = lib;
-  const rest = lib.filter(p => !p.installed).length;
+  const filter = S?.lineFilter || null;
+  const lines = ['全部','共通线','千岁线','玲线','结灯线','番外'];
+  const list = lib.filter(p => !filter || p.line === filter || (filter==='共通线' && p.line==='资源'));
   const connected = !!S?.device?.connected;
   // 关键错误/提示接线：库损坏、手环应用过旧、后端状态失败都要看得见，不能静默。
   const notices = [];
-  if (S?.libraryError) notices.push(`<p class="notice bad">补全资源包不可用：${esc(S.libraryError)}</p>`);
+  if (S?.libraryError) notices.push(`<p class="notice bad">章节包不可用：${esc(S.libraryError)}</p>`);
   if (S?.bandGameLegacy) notices.push(`<p class="notice warn">手环上《星光咖啡馆与死神之蝶》版本过旧，请先更新手环应用再同步。</p>`);
   if (S?.error) notices.push(`<p class="notice bad">${esc(S.error.code||'出错')}：${esc(S.error.detail||'')}</p>`);
-  if (S?.installedBroken?.length) notices.push(`<p class="notice warn">有 ${S.installedBroken.length} 个已装资源包读不出来，建议重传：${esc(S.installedBroken.join('、'))}</p>`);
-  if (S?.verifyingInstall) notices.push('<p class="notice warn">正在核对手环安装状态…</p>');
-  const ready = connected && !!S?.device?.alive && !(S?.transfer?.started && !S.transfer.stalled) && !S?.bandGameLegacy && !S?.verifyingInstall;
+  if (S?.installedBroken?.length) notices.push(`<p class="notice warn">有 ${S.installedBroken.length} 个已装章节读不出来，建议重传：${esc(S.installedBroken.join('、'))}</p>`);
+  const appReady = !!S?.saveProtocol;
+  const initialSync = !!S?.initialSync;
+  const ready = connected && appReady && S.catalogReady && !initialSync && !S.bandGameLegacy && (!S.transfer || S.transfer.stalled);
   return `
   ${!connected ? `<button class="btn block" style="margin-bottom:8px" ${actionPending?'disabled':''} onclick="act('connect')">连接手环</button>` : ''}
   ${connected ? `<button class="btn ghost block" style="margin-bottom:12px" ${actionPending?'disabled':''} onclick="act('launch')">打开《星光咖啡馆与死神之蝶》</button>` : ''}
+  ${initialSync ? `<button class="btn block initial-sync-action" style="margin-bottom:12px" disabled><span class="sync-spinner" aria-hidden="true"></span>正在读取手环数据</button>` : ''}
   ${!connected ? `<p class="notice warn">连接手环并等《星光咖啡馆与死神之蝶》返回数据后，才能同步或管理数据。</p>` : ''}
   ${notices.join('')}
+  ${connected && (S.verifyingPack || (!S.catalogReady && !initialSync)) ? `<div role="status" class="notice warn">${S.verifyingPack ? (S.verifyMissing ? `手环未登记「${esc(S.verifyingPack)}」，请重传此包。` : `等待手环核对「${esc(S.verifyingPack)}」`) : '尚未收到手环资源包列表'} <button class="btn sm ghost" ${actionPending?'disabled':''} onclick="act('refresh-list')">刷新列表</button></div>` : ''}
+  <div class="filters">${lines.map(l=>{
+    const val = l==='全部' ? 'line:*' : 'line:'+l;
+    const on = (l==='全部' && !filter) || filter===l;
+    return `<button class="chip ${on?'on':''}" onclick="act('${val}')">${l}</button>`;
+  }).join('')}</div>
   <div class="panel" style="margin-top:10px">
   ${list.map(p => {
     const cur = p.active, part = S?.resume && S.resume.packId === p.id;
+    const canPush = ready && (!S.verifyingPack || (S.verifyMissing && S.verifyingPack === p.id)) && (!S.transfer || cur);
     return `<div class="chap">
-      <div class="l1"><span class="t">${esc(p.title)}</span>
+      <div class="l1"><span class="t">${esc(p.title)}${p.line==='资源'?' <span class="tag">先同步</span>':''}</span>
         ${p.installed?`<span class="tag ok">已安装</span>`:part?`<span class="tag warn">待续传</span>`:cur?`<span class="tag acc">传输中</span>`:''}</div>
-      <div class="l2"><span class="meta num">${p.files?Number(p.files)+' 个文件 · ':''}${fmtSize(p.bytes)}${p.minutes?' · 阅读约 '+fmtMin(p.minutes):''}</span>
+      <div class="l2"><span class="meta num">${fmtSize(p.bytes)}${p.minutes?' · 约 '+fmtMin(p.minutes):' · 跨章共享场景图'}</span>
         <span class="ops">${p.installed
-          ?`<button class="btn sm ghost" ${!ready||actionPending?'disabled':''} onclick="act('sync:${p.number}')">重传</button><button class="btn sm text" ${!ready||actionPending?'disabled':''} style="color:var(--bad)" onclick="confirmDelete(${jsArg(p.id)},${jsArg(p.title)},${Number(p.bytes)||0})">删除</button>`
-          :`<button class="btn sm" ${!ready||actionPending?'disabled':''} onclick="act('sync:${p.number}')">${part?'继续':'同步'}</button>`}</span></div>
+          ?`<button class="btn sm ghost" ${!canPush||actionPending?'disabled':''} onclick="act('sync:${p.number}')">${S.restartPack === p.id ? '从头推送' : '重传'}</button><button class="btn sm text" ${!ready||S.verifyingPack||S.transfer||actionPending?'disabled':''} style="color:var(--bad)" onclick="confirmDelete(${jsArg(p.id)},${jsArg(p.title)},${Number(p.bytes)||0})">删除</button>`
+          :initialSync
+            ?`<button class="btn sm" disabled aria-label="正在读取手环数据"><span class="sync-spinner" aria-hidden="true"></span></button>`
+            :`<button class="btn sm" ${!canPush||actionPending?'disabled':''} onclick="act('sync:${p.number}')">${S.restartPack === p.id ? '从头推送' : part?'继续':'同步'}</button>`}</span></div>
       ${cur&&S.transfer?`<div class="prog"><i style="width:${S.transfer.percent}%"></i></div>`:''}
     </div>`;
-  }).join('') || '<div class="empty">暂无补全资源包</div>'}
+  }).join('') || '<div class="empty">该线路下没有章节</div>'}
   </div>
-  <button class="btn block" style="margin-top:14px" ${!ready||actionPending?'disabled':''} onclick="act('sync-all')" ${rest?'':'disabled'}>同步剩余 ${rest} 个资源包</button>
-  <p class="foot-note">补全资源包包含图片及配套章节文本。<br>旧版本资源可重新推送覆盖。</p>`;
+  <p class="foot-note">剧情文本随手环应用安装，插件只推送图片。<br>旧版本章节重传即可覆盖更新。</p>`;
 }
 
 function confirmDelete(id, title, bytes){
-  openSheet(`<h3>删除「${esc(title)}」？</h3><p>从手环删除该资源包（${fmtSize(bytes)}），删除后需重新推送。不影响存档。</p>
+  openSheet(`<h3>删除「${esc(title)}」？</h3><p>从手环删除该章节（${fmtSize(bytes)}），删除后需重新同步才能阅读。不影响存档。</p>
     <div class="ops"><button class="btn ghost" onclick="closeSheet()">取消</button>
-    <button class="btn" style="background:var(--bad)" onclick="closeSheet();act(${jsArg('delete:'+id)})">删除</button></div>`);
+    <button class="btn" style="background:var(--bad)" onclick="closeSheet();act('delete:${id}')">删除</button></div>`);
 }
 
 function saveRows(){
@@ -279,55 +345,63 @@ function savesHTML(){
   const ready = !!S?.saveProtocol && !S?.savesBusy && !actionPending;
   const loaded = !!S?.saveProtocol;
   const manual = rows.filter(r => !r.auto).length;
-  const current = null;
+  const current = S?.pendingCurrentSave || null;
   return `
   <div class="saves-ops">
     <button class="btn ghost" ${!ready?'disabled':''} onclick="act('save-export')">${icon('upload')}导出到剪贴板</button>
     <button class="btn ghost" ${!ready?'disabled':''} onclick="act('save-import')">${icon('download')}从剪贴板导入</button>
   </div>
-  <div class="sec">手环上的存档<span class="num">${manual} 个手动槽${rows.some(r=>r.auto) ? ' · 自动存档 1' : ''}</span><button class="lk" ${!loaded||S?.savesBusy||actionPending?'disabled':''} onclick="act('save-refresh')">刷新</button></div>
-  ${!loaded?`<p class="notice warn">${S?.device?.connected?'正在等待《星光咖啡馆与死神之蝶》返回存档能力…':'连接手环并打开游戏后才能读取存档。'}</p>`:''}
+  <button class="btn block" style="margin-top:12px" ${!ready?'disabled':''} onclick="act('save-capture')">${icon('clock')}${current?'重新读取当前进度':'读取当前进度'}</button>
+  <div class="sec">手环上的存档<span class="num">${manual} 个手动槽${rows.some(r=>r.auto) ? ' · 自动存档 1' : ''}</span><button class="lk" ${!loaded||S?.savesBusy||S?.initialSync||actionPending?'disabled':''} onclick="act('save-refresh')">刷新</button></div>
+  ${!loaded&&!S?.savesCached?`<p class="notice warn">${S?.device?.connected?'正在等待《星光咖啡馆与死神之蝶》返回存档能力…':'连接手环并打开游戏后才能读取存档。'}</p>`:''}
+  ${!S?.device?.connected&&S?.savesCached?`<p class="notice">当前显示插件本地保存的存档快照；连接手环后会自动更新。</p>`:''}
   ${S?.savesBusy?`<div class="loading-line">${icon('refresh-cw')}<span>正在处理存档…</span></div>`:''}
-  ${S?.savesNotice?`<p class="notice">${esc(S.savesNotice)}</p>`:''}
   ${S?.savesError?`<p class="foot-note" style="color:var(--bad)">${esc(S.savesError)}</p>`:''}
   ${current?`<p class="foot-note" style="color:var(--accent);margin-top:10px">当前进度：${esc(current.chapter)} · ${esc(current.scene_label||('场景 '+(current.scene||1)))}。选择已有槽覆盖，或在末尾新建。</p>`:''}
   <div class="panel">
   ${rows.length ? rows.map(r => {
     // 剧情正文随手环应用内置；章节资源包只影响图片。没有资源包不该禁用读档。
     const packId = r.data?.packId;
-    const hasPack = !packId || (S?.installed||[]).some(i => i.id === packId);
+    const hasImages = !packId || (S?.installed||[]).some(i => i.id === packId);
     return `
     <div class="save-row"><div class="info">
-        <div class="t">${esc(saveTitle(r.data))}${r.auto?'<span class="tag">自动</span>':`<span class="tag">槽 ${r.slot+1}</span>`}${hasPack?'':'<span class="tag warn">资源未安装</span>'}${r.data?.cloudConflict?'<span class="tag acc">云冲突副本</span>':''}${!r.auto&&current?'<span class="tag acc">可覆盖</span>':''}</div>
+        <div class="t">${esc(saveTitle(r.data))}${r.auto?'<span class="tag">自动</span>':`<span class="tag">槽 ${r.slot+1}</span>`}${hasImages?'':'<span class="tag warn">无图片</span>'}${r.data?.cloudConflict?'<span class="tag acc">云冲突副本</span>':''}${!r.auto&&current?'<span class="tag acc">可覆盖</span>':''}</div>
         <div class="m num">${esc(saveScene(r.data))}${saveTime(r.data)?' · '+esc(saveTime(r.data)):''}</div></div>
       <div class="ops">
         ${r.auto?'':`<button class="ibtn" aria-label="读档" ${ready?'':'disabled'} onclick="${ready?`act('save-load:${r.slot}')`:''}">${icon('play')}</button>
+        <button class="btn sm ghost" ${ready&&current?'':'disabled'} onclick="${ready&&current?`confirmOverwriteSave(${r.slot},${jsArg(saveTitle(r.data))})`:''}">覆盖</button>
         <button class="ibtn warn" aria-label="删除" ${ready?'':'disabled'} onclick="confirmDeleteSave(${r.slot},${jsArg(saveTitle(r.data))})">${icon('trash-2')}</button>`}
       </div></div>`;}).join('') : '<div class="empty">手环上还没有存档</div>'}
+    ${current?`<div class="save-row add-save-row"><div class="info">
+        <div class="t">空存档槽 ${manual+1}</div>
+        <div class="m">${esc(current.chapter)} · ${esc(current.scene_label||('场景 '+(current.scene||1)))}</div></div>
+      <button class="btn sm" ${ready?'':'disabled'} onclick="act('save-write:${manual}')">保存到这里</button></div>`:''}
   </div>
   ${S?.saveExport?`<p class="foot-note" style="color:var(--ok)">已复制 ${S.saveExport.slots} 个存档到剪贴板${S.saveExport.verified?'（已核对）':''}</p>`:''}
   ${S?.saveImport?`<p class="foot-note" style="color:var(--ok)">导入 ${S.saveImport.incoming} 个，跳过 ${S.saveImport.duplicates} 个重复</p>`:''}
-  <p class="foot-note">读档即设为「继续阅读」。补全资源包可从推送页重新同步；存档保存在手环上，换机前请先导出。</p>`;
+  <p class="foot-note">读档即设为「继续阅读」。缺章节资源包时仍可读正文，只显示纯文字。插件会保存最近读取的存档快照，连接后自动更新。</p>`;
+}
+function confirmOverwriteSave(slot, title){
+  openSheet(`<h3>覆盖存档 ${slot+1}？</h3><p>「${esc(title)}」会被当前游戏进度替换，原存档不可恢复。</p>
+    <div class="ops"><button class="btn ghost" onclick="closeSheet()">取消</button>
+    <button class="btn" onclick="closeSheet();act('save-write:${slot}')">覆盖</button></div>`);
 }
 function confirmDeleteSave(slot, title){
   openSheet(`<h3>删除存档？</h3><p>删除手环上「${esc(title)}」这条存档，不可恢复。</p>
     <div class="ops"><button class="btn ghost" onclick="closeSheet()">取消</button>
-    <button class="btn" style="background:var(--bad)" onclick="closeSheet();deleteSave(${slot})">删除</button></div>`);
-}
-async function deleteSave(slot){
-  await act('save-delete:'+slot);
-  if (S?.confirmDeleteSave === String(slot)) await act('save-delete-ok:'+slot, {force:true});
+    <button class="btn" style="background:var(--bad)" onclick="closeSheet();act('save-delete:${slot}');act('save-delete-ok:${slot}')">删除</button></div>`);
 }
 
 function statsHTML(){
   const s = S?.stats;
-  const ready = !!S?.statsSupported && !S?.statsBusy && !actionPending;
+  const ready = !!S?.statsSupported && !S?.statsBusy && !S?.initialSync && !actionPending;
   if (!s) return `<div class="empty" style="padding-top:60px">${S?.statsBusy?'正在读取统计…':'还没有统计数据'}<br><br><button class="btn ghost" ${!ready?'disabled':''} onclick="act('stats-refresh')">${icon('refresh-cw')}读取统计</button></div>
     ${S?.statsBusy?`<div class="loading-line">${icon('refresh-cw')}<span>正在读取手环统计…</span></div>`:''}
     ${S?.statsError?`<p class="foot-note" style="color:var(--bad)">${esc(S.statsError)}</p>`:''}`;
   const recent = s.recent || [];
   const max = Math.max(...recent.map(r=>r.seconds), 1);
   return `
+  ${!S?.device?.connected&&S?.statsCached?`<p class="notice">当前显示插件本地保存的统计快照；连接手环后会自动更新。</p>`:''}
   <div class="stat-lead"><div class="v num">${esc(s.totalLabel||'0')}</div><div class="k">总阅读时长</div></div>
   <div class="panel" style="margin-top:16px">
     <div class="kv"><span class="k">累计阅读天数</span><span class="v">${esc(s.readingDaysLabel||'—')}</span></div>
@@ -353,11 +427,15 @@ function qqAvatar(url, name, cls='avatar'){
 function accountHTML(){
   const phase = S?.cloudPhase || 'loading';
   const auth = S?.accountAuth || 'idle';
-  const deviceAuth = phase === 'waiting-authorization' || phase === 'waiting-binding';
+  const deviceAuth = phase === 'waiting-authorization';
+  const authorized = auth === 'authorized';
   const bound = !!S?.cloudQq;
+  const official = S?.cloudQq === '已授权';
   const busy = auth === 'authorizing' || actionPending;
 
-  if (auth !== 'authorized') {
+  if (!authorized) {
+    // `error` 是「宿主读账号出错了」（网络/会话），与「你还没登录」是两件事：
+    // 前者重试可能就好，后者必须先去 AstroBox 登录。别让两种都显示同一句话。
     const detail = {
       authorizing: '正在读取 AstroBox 账号…',
       denied: 'AstroBox 还没登录：请先在 AstroBox 里登录账号，再回来授权。',
@@ -371,47 +449,45 @@ function accountHTML(){
       <div class="flow-step"><span>2</span><div><b>绑定 QQ</b><small>QQ 成为主账号，之后自动登录</small></div></div>
     </div>
     <button class="btn block" style="margin-top:16px" ${busy?'disabled':''} onclick="act('cloud-authorize')">${icon('log-in')}${auth==='error'?'重试授权':'授权 AstroBox 账号'}</button>
-    <p class="foot-note">${esc(detail)}</p>
-    ${S?.cloudDetail && S.cloudDetail !== detail ? `<p class="acct-detail">${esc(S.cloudDetail)}</p>` : ''}
-    <div class="sec">账号管理</div>
-    <div class="panel account-manage"><button class="manage-row danger" ${busy?'disabled':''} onclick="confirmForgetAccount()">${icon('log-out')}<span><b>忘记本机授权</b><small>不删除云端存档和 QQ 绑定</small></span>${icon('chevron-right')}</button></div>`;
+    <p class="foot-note">${esc(detail)}</p>`;
   }
 
-  const title = S?.cloudQqName || (bound ? 'QQ 主账号' : 'AstroBox 账号已授权');
+  const title = S?.cloudQqName || (official ? '官方 QQ 机器人' : bound ? 'QQ 主账号' : 'AstroBox 账号已授权');
   const phaseTag = {
     synced:'<span class="tag ok">已同步</span>', idle:'<span class="tag ok">已连接</span>',
     syncing:'<span class="tag acc">同步中…</span>', applying:'<span class="tag acc">写入中…</span>',
     offline:'<span class="tag warn">离线</span>', failed:'<span class="tag bad">同步失败</span>',
-    unbound:'<span class="tag">未绑定 QQ</span>', 'waiting-binding':'<span class="tag warn">待设备授权</span>', 'waiting-authorization':'<span class="tag warn">待设备授权</span>',
+    unbound:'<span class="tag">未绑定 QQ</span>', 'waiting-binding':'<span class="tag warn">待绑定</span>', 'waiting-authorization':'<span class="tag warn">待设备授权</span>',
   }[phase] || `<span class="tag">${esc(phase)}</span>`;
   // 页头直接给「主账号 + 号」，下面就不再重复列一遍 QQ 昵称/QQ 号 ——
   // 旧版把同一份身份写了三处（页头、流程条、信息卡），一屏里三行一样的字。
-  const identity = bound
+  const identity = official
+    ? '官方 QQ 机器人授权身份'
+    : bound
     ? `QQ ${esc(S.cloudQq)}${S?.cloudAccountName?' · '+esc(S.cloudAccountName):''}`
     : 'AstroBox 账号关联身份';
   return `
   <div class="acct-head">
-    ${qqAvatar(S?.cloudQq ? `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(S.cloudQq)}&s=100` : '', title)}
+    ${qqAvatar(/^\d{5,12}$/.test(S?.cloudQq || '') ? `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(S.cloudQq)}&s=100` : '', title)}
     <div class="who"><div class="nm">${esc(title)}</div><div class="sub num">${identity}</div></div>
     ${phaseTag}
   </div>
   <div class="account-flow compact">
     <div class="flow-step done"><span>${icon('check')}</span><div><b>AstroBox 已授权</b><small>${esc(S?.cloudAccountName||'')}</small></div></div>
-    <div class="flow-step ${bound?'done':'on'}"><span>${bound?icon('check'):'2'}</span><div><b>${bound?'QQ 已绑定':'绑定 QQ'}</b><small>${bound?'之后会自动登录':'一个 AstroBox 账号只绑定一个 QQ'}</small></div></div>
+    <div class="flow-step ${bound?'done':'on'}"><span>${bound?icon('check'):'2'}</span><div><b>${official?'官方 QQ 已授权':bound?'QQ 已绑定':'绑定 QQ'}</b><small>${official?'官方机器人身份已关联云存档':bound?'之后会自动登录':'一个 AstroBox 账号只绑定一个 QQ'}</small></div></div>
   </div>` + (S?.cloudDetail && S.cloudDetail !== '—' ? `
   <p class="acct-detail">${esc(S.cloudDetail)}</p>` : '') + `
-  ${S?.cloudMigrationPending?`<div class="panel" style="padding:14px 15px;margin-top:12px"><p class="acct-detail">账号已切换。确认前不会同步；确认后会将当前手环存档迁入新账号。</p>${S.cloudMigrationReady?`<button class="btn block" ${actionPending?'disabled':''} onclick="act('cloud-migrate')">${icon('refresh-cw')}确认迁移手环存档</button>`:'<p class="foot-note">先完成 AstroBox 授权与 QQ 绑定，再确认迁移。</p>'}</div>`:''}
-  ${bound&&!S?.cloudMigrationPending?`<button class="btn ghost block" style="margin-top:12px" ${actionPending?'disabled':''} onclick="act('cloud-sync')">${icon('refresh-cw')}立即同步</button>`:''}
+  ${bound?`<button class="btn ghost block" style="margin-top:12px" ${actionPending?'disabled':''} onclick="act('cloud-sync')">${icon('refresh-cw')}${S.cloudMigrationPending?'确认同步手环存档到此账号':'立即同步'}</button>`:''}
   ${bound?`
     <div class="sec">QQ 绑定</div>
-    <div class="panel"><div class="manage-row static">${icon('check')}<span><b>已绑定 QQ ${esc(S.cloudQq||'')}</b><small>一个 AstroBox 账号只绑定一个 QQ；换绑请在 QQ 群联系管理员</small></span></div></div>`:S?.cloudCode?(() => {
+    <div class="panel"><div class="manage-row static">${icon('check')}<span><b>${official?'已通过官方 QQ 机器人授权':`已绑定 QQ ${esc(S.cloudQq||'')}`}</b><small>${official?'授权身份已关联此云存档':'一个 AstroBox 账号只绑定一个 QQ；换绑请在 QQ 群联系管理员'}</small></span></div></div>`:S?.cloudCode?(() => {
       const expired = bindingExpired(S.cloudExpiresAt);
       return `
     <div class="sec">${deviceAuth?'设备授权':'绑定 QQ'}</div>
     <div class="panel" style="padding:14px 15px">
       <div style="font-size:13px;color:var(--sub);line-height:1.8">${expired
         ? '这条命令已经过期，请生成新命令。'
-        : `复制下面的命令，到 QQ 群 <b style="color:var(--text)">1105166284</b> 粘贴发送，然后点「${deviceAuth?'领取凭证':'检查绑定'}」。`}</div>
+        : `复制下面的命令，在 QQ 群直接发送，然后点「${deviceAuth?'领取凭证':'检查授权'}」。`}</div>
       <div class="code-display${expired?' expired':''}"><span class="code-text">${esc(S.cloudCode)}</span>
         <button class="copy-btn" onclick="copyText(${jsArg(S.cloudCode)})" aria-label="复制绑定命令">${icon('copy')}<span>复制</span></button></div>
       <div class="bind-foot"><span class="bind-expire" id="bind-expire">${esc(bindingExpiryLabel(S.cloudExpiresAt))}</span>
@@ -421,10 +497,10 @@ function accountHTML(){
       </div>
     </div>`;
     })():`
-    <div class="sec">设备授权</div>
+    <div class="sec">绑定 QQ</div>
     <div class="panel" style="padding:14px 15px">
-      <div style="font-size:13px;color:var(--sub);line-height:1.8">生成一次性设备授权命令，到 QQ 群 <b style="color:var(--text)">1105166284</b> 发送，然后领取凭证。</div>
-      <button class="btn ghost block" style="margin-top:12px" ${busy?'disabled':''} onclick="act('cloud-binding-code')">${icon('link')}生成授权命令</button>
+      <div style="font-size:13px;color:var(--sub);line-height:1.8">生成一次性授权命令，在 QQ 群直接发送。官方机器人身份将关联此云存档。</div>
+      <button class="btn ghost block" style="margin-top:12px" ${busy?'disabled':''} onclick="act('cloud-binding-code')">${icon('link')}申请授权命令</button>
     </div>`}
   <div class="sec">账号管理</div>
   <div class="panel account-manage">
@@ -432,12 +508,6 @@ function accountHTML(){
     <button class="manage-row danger" ${actionPending?'disabled':''} onclick="confirmForgetAccount()">${icon('log-out')}<span><b>忘记本机授权</b><small>不删除云端存档和 QQ 绑定</small></span>${icon('chevron-right')}</button>
   </div>
   <p class="foot-note">QQ 是主账号，AstroBox 账号只用于确认“这台设备属于谁”。</p>`;
-}
-
-function confirmForgetAccount(){
-  openSheet(`<h3>忘记本机账号授权？</h3><p>插件会清除本机设备凭证。下次需要重新授权 AstroBox 账号，但云端存档和 QQ 绑定不会被删除。</p>
-    <div class="ops"><button class="btn ghost" onclick="closeSheet()">取消</button>
-    <button class="btn" style="background:var(--bad)" onclick="closeSheet();act('cloud-forget')">忘记授权</button></div>`);
 }
 
 function bindingExpired(iso){ return Number.isFinite(Date.parse(iso || '')) ? Date.parse(iso) <= Date.now() : false }
@@ -449,24 +519,30 @@ function bindingExpiryLabel(iso){
   return `剩余 ${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`;
 }
 
+function confirmForgetAccount(){
+  openSheet(`<h3>忘记本机账号授权？</h3><p>插件会清除本机设备凭证。下次需要重新授权 AstroBox 账号，但云端存档和 QQ 绑定不会被删除。</p>
+    <div class="ops"><button class="btn ghost" onclick="closeSheet()">取消</button>
+    <button class="btn" style="background:var(--bad)" onclick="closeSheet();act('cloud-forget')">忘记授权</button></div>`);
+}
+
 function settingsHTML(){
   const mode = S?.transferMode || 'steady';
-  const auto = !!S?.autoLaunch;
   const logFilter = S?.logFilter || 'all';
   return `
   <div class="sec">传输</div>
   <div class="panel">
-    <div class="set-row"><div class="l"><div class="t">分片档位</div><div class="d">${S?.turboBlocked?esc(S.turboBlocked):'两档均逐片确认；默认分片为 16 KB / 32 KB'}</div></div>
+    <div class="set-row"><div class="l"><div class="t">分片档位</div><div class="d">${S?.turboBlocked?esc(S.turboBlocked):'正常档窗口 6–10 片；激进档 12 片起，近距离更快'}</div></div>
       <div class="seg"><button class="${mode==='steady'?'on':''}" onclick="act('mode:steady')">正常</button><button class="${mode==='turbo'?'on':''}" onclick="act('mode:turbo')">激进</button></div></div>
-    <div class="set-row"><div class="l"><div class="t">连接后自动打开游戏</div><div class="d">连上手环后顺带把《星光咖啡馆与死神之蝶》调到前台</div></div>
-      <div class="sw ${auto?'on':''}" onclick="act('auto-launch:${auto?'off':'on'}')"></div></div>
     <div class="set-row"><div class="l"><div class="t">未完成缓存</div><div class="d num">${fmtSize(S?.cacheBytes||0)} · ${S?.cacheFiles||0} 个文件</div></div>
       <button class="btn sm ghost" onclick="act('clear-cache')">清理</button></div>
   </div>
   <div class="sec">设备<span>${(S?.devices||[]).length>1?`${S.devices.length} 台在线`:''}</span></div>
   <div class="panel">
     <div class="set-row"><div class="l"><div class="t">${esc(S?.device?.name||'未连接')}</div><div class="d">${S?.bandVersion?'应用 '+esc(S.bandVersion):'syncProtocol 协商后显示'}${S?.saveProtocol?' · 存档协议 v'+S.saveProtocol:''}</div></div>
-      <div class="ops-inline"></div></div>
+      <div class="ops-inline">
+        ${(S?.devices||[]).length>1?'<button class="btn sm ghost" onclick="openDeviceSheet()">切换设备</button>':''}
+        <button class="btn sm ghost" ${actionPending?'disabled':''} onclick="act('devices-refresh')">扫描</button>
+      </div></div>
   </div>
   <div class="sec">运行日志
     <span><button class="lk" onclick="act('logfilter:${logFilter==='all'?'warn':logFilter==='warn'?'error':'all'}')">${{all:'全部',warn:'警告',error:'错误'}[logFilter]}</button> · <button class="lk" onclick="act('log-clear')">清空</button></span></div>
@@ -476,14 +552,17 @@ function settingsHTML(){
   <div class="sec">关于</div>
   <div class="panel">
     <div class="about"><span>插件版本</span><span class="num">${esc(S?.version||'—')}</span></div>
+    <div class="about"><span>项目主页</span><button class="lk link-out" onclick="act('open-website')">miband.qihe0507.top ${icon('external-link')}</button></div>
     <div class="about"><span>作者</span><span>其核</span></div>
+    <button class="btn ghost block update-btn" ${actionPending?'disabled':''} onclick="act('check-update')">${icon('refresh-cw')}检查更新</button>
+    ${S?.updateStatus?`<p class="update-status ${S.updateAvailable?'new':''}">${esc(S.updateStatus)}</p>`:''}
   </div>
-  <p class="foot-note">《星光咖啡馆与死神之蝶》是 Yuzusoft 的作品。本项目是非官方、非商业的穿戴设备适配。</p>`;
+  <p class="foot-note">《星光咖啡馆与死神之蝶》是 AZARASHI SOFT 的作品。本项目是非官方的穿戴设备适配。</p>`;
 }
 
 // 渲染：只有「结构相关数据」变了才重绘内容区。
-// 轮询到的传输进度每 700ms 都在变，但那只更新顶部传输卡，**不能**整页重绘 ——
-// 否则入场动画每 700ms 重播一次（真机表现为「一直在播放动画」），还会丢焦点、闪屏。
+// 轮询到的传输进度每 500ms 都在变，但那只更新顶部传输卡，**不能**整页重绘 ——
+// 否则入场动画每 500ms 重播一次（真机表现为「一直在播放动画」），还会丢焦点、闪屏。
 let lastSig = '';
 // 只有「切页」与「首次绘制」该播入场动画；轮询与操作完成后的重绘一律 no-anim。
 // 用一次性标记，避免 animate=false 把后续切页也永久关掉。
@@ -497,17 +576,17 @@ function structureSig(){
     inst: (S.installed||[]).map(i=>i.id),
     saves: [S.saveAuto, S.saveSlots, S.pendingCurrentSave, S.savesError, S.saveExport, S.saveImport],
     stats: S.stats ? [S.stats.totalLabel, S.stats.recent?.length] : null,
-    acc: [S.cloudPhase, S.cloudQq, S.cloudQqName, S.cloudCode, S.cloudExpiresAt, S.cloudAccountName, S.cloudDetail, S.accountAuth],
-    set: [S.transferMode, S.autoLaunch, S.logFilter, (S.logs||[]).length, S.updateStatus, S.updateAvailable],
-    notices: [S.status, S.statusKind, S.libraryError, S.bandGameLegacy, S.error, S.installedBroken, S.savesBusy, S.savesNotice, S.statsBusy, S.statsError, S.saveProtocol, S.stage, S.transfer?.started, S.transfer?.stalled, actionPending],
-    dev: [S.device?.name, S.device?.connected, S.device?.alive, (S.devices||[]).map(d=>[d.name,d.addr,d.connected])],
-    queue: S.queue?.length,
+    acc: [S.cloudPhase, S.cloudQq, S.cloudQqName, S.cloudCode, S.cloudExpiresAt, S.cloudAccountName, S.cloudDetail, S.accountAuth, S.cloudMigrationPending],
+    set: [S.transferMode, S.logFilter, (S.logs||[]).length, S.updateStatus, S.updateAvailable],
+    notices: [S.libraryError, S.bandGameLegacy, !!S.error, S.installedBroken?.length, S.savesBusy, S.statsBusy, S.initialSync, S.savesCached, S.statsCached, actionPending],
+    dev: [S.device?.name, S.device?.connected, (S.devices||[]).map(d=>[d.name,d.addr,d.connected])],
+    line: S.lineFilter, pushState: [S.catalogReady,S.verifyingPack,S.verifyMissing,S.restartPack,S.transfer?.stalled,S.saveProtocol,S.resume?.packId],
   });
 }
 
 function render(animate){
   if (!S) { $('#view').innerHTML = '<div class="empty" style="padding-top:80px">正在连接插件…</div>'; return; }
-  renderNav(); renderDevice(); renderTransfer();   // 外壳每轮都轻量更新，不做动画
+  renderNav(); renderDevice(); renderInitialSync(); renderBandRecovery(); renderTransfer();
   const sig = structureSig();
   if (sig === lastSig) { tickCountdown(); return; }   // 结构没变：不碰 DOM，动画自然不会重播
   lastSig = sig;
@@ -516,8 +595,7 @@ function render(animate){
   const cls = (animate === true || animateNext) ? 'page' : 'page no-anim';
   animateNext = false;
   const focus = document.activeElement?.id;
-  const status = S.status ? `<p class="notice ${{good:'good',warn:'warn',bad:'bad'}[S.statusKind] || ''}" role="status">${esc(S.status)}</p>` : '';
-  $('#view').innerHTML = `<div class="${cls}">${status}${body}</div>`;
+  $('#view').innerHTML = `<div class="${cls}">${body}</div>`;
   $('#view').querySelectorAll('.page>*').forEach((el,i)=>el.style.setProperty('--i',i));
   $('#view').querySelectorAll('.day').forEach((el,i)=>el.style.setProperty('--i',i));
   if (focus && $(`#${focus}`)) $(`#${focus}`).focus();
@@ -545,6 +623,6 @@ function tickCountdown(){
 // ---------- 启动：首屏 + 轮询 ----------
 // 首次打开自动扫描在线设备，让顶栏在多设备时立即变成选择菜单。
 // 这不是“连接”，只在宿主设备列表上枚举，不会启动探测或占用手环通道。
-fetchState();
-setInterval(fetchState, 700);   // 传输进度刷新节拍；动作后立即 fetchState 另算
+fetchState().then(()=>act('devices-refresh', { force:true }));
+setInterval(fetchState, 500);   // 传输速度与剩余时间每 0.5 秒刷新；动作后立即 fetchState 另算
 setInterval(tickCountdown, 1000); // 绑定码倒计时只改文本，不重绘

@@ -485,44 +485,14 @@ pub fn badge(value: impl Into<String>, fg: &str, bg: &str) -> Node {
         .shrink(0.0)
 }
 
-/// 分段进度条：把 `percent` 摊到 `segments` 个等宽小块上。
+/// 分段进度条：**已由 `glass::progress_bar` 取代**。
 ///
-/// 刻意不用「一个轨道 + 一个百分比宽度的填充」：宿主 `ui-v3` 的 `width` 只收 u32 像素，
-/// 百分比宽度得走 `prop("width","62%")` 这个逃生舱，万一宿主不认就整条塌掉。
-/// 换成「每段 `flex-grow(1)` + 逐段改色」，渲染结果与宿主能力无关，只会粗细不同。
-/// 条高由调用方指定（传输任务卡的 hero 条 12px，比列表里的 8px 粗一档）。
-pub fn segmented_bar_sized(
-    percent: u32,
-    segments: u32,
-    height: u32,
-    track: &str,
-    colors: &[String],
-) -> Node {
-    let segments = segments.max(1);
-    let filled = ((percent.min(100) as u64 * segments as u64) / 100) as u32;
-    let mut bar = Node::new(Tag::Div).full().row().gap(2);
-    for index in 0..segments {
-        let color = if index < filled {
-            // 逐段在两色之间插值，让「一条渐变」跨在多个独立元素上。
-            let t = index as f32 / (segments.saturating_sub(1)).max(1) as f32;
-            colors.get(0).zip(colors.get(1)).map_or_else(
-                || track.to_string(),
-                |(a, b)| crate::theme::lerp_hex(a, b, t),
-            )
-        } else {
-            track.to_string()
-        };
-        bar = bar.child(
-            Node::new(Tag::Div)
-                .grow(1.0)
-                .h(height)
-                .radius(height / 2)
-                .bg(&color)
-                .transition(crate::theme::TRANSITION),
-        );
-    }
-    bar
-}
+/// 保留这条说明是因为那段推理仍然成立：宿主 `ui-v3` 的 `width` 只收 u32 像素，
+/// 百分比宽度得走 `prop("width","62%")` 这个逃生舱，而那个键不在宿主白名单里，
+/// 整条会塌掉。所以进度条只能「N 个等宽小块按百分比点亮」。
+///
+/// v3 把实现收进了 `glass::progress_bar`（单色版，去掉逐段插值 ——
+/// 传输条已经足够细，插值看不出来，却多了一次 `lerp_hex` 计算）。
 
 #[cfg(test)]
 mod tests {

@@ -8,147 +8,167 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedeemIdentity {
-    pub generation: u64,
-    pub account: String,
-    pub challenge: String,
-    pub device: String,
-}
+pub const SCHEMA: u32 = 1;
 
-#[derive(Default)]
-pub struct RedeemGate(Option<RedeemIdentity>);
-
-impl RedeemGate {
-    pub fn begin(&mut self, identity: RedeemIdentity) -> bool {
-        if self.0.is_some() { return false; }
-        self.0 = Some(identity);
-        true
-    }
-    pub fn matches(&self, identity: &RedeemIdentity) -> bool { self.0.as_ref() == Some(identity) }
-    pub fn busy(&self) -> bool { self.0.is_some() }
-    pub fn finish(&mut self, identity: &RedeemIdentity) {
-        if self.matches(identity) { self.0 = None; }
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn verify_game_response(value: &Value) -> Result<(), &'static str> {
+    if value.get("game").and_then(Value::as_str) == Some("cafestella")
+        && value.get("gameProtocol").and_then(Value::as_u64) == Some(1)
+    {
+        Ok(())
+    } else {
+        Err("云服务器未确认星光存档隔离协议")
     }
 }
 
-pub fn connection_invalidates_cloud(gate: &RedeemGate) -> bool { !gate.busy() }
-
-pub fn automatic_cloud_start_allowed(gate: &RedeemGate) -> bool { !gate.busy() }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeferredSync {
-    pub session: u64,
-    pub account: String,
-    attempts: u8,
-    phase: DeferredPhase,
-    ticket: u64,
+#[test]
+fn cloud_responses_must_confirm_cafestella_protocol() {
+    use serde_json::json;
+    assert!(verify_game_response(&json!({"game":"cafestella","gameProtocol":1})).is_ok());
+    assert!(verify_game_response(&json!({"game":"other","gameProtocol":1})).is_err());
+    assert!(verify_game_response(&json!({"game":"cafestella","gameProtocol":2})).is_err());
+    assert!(verify_game_response(&json!({"game":"cafestella"})).is_err());
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DeferredPhase { Waiting, Queued, Sent(String), Exhausted }
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudPhase {
+    Unconfigured,
+    Loading,
+    SignedOut,
+    Unbound,
+    WaitingAuthorization,
+    Idle,
+    Syncing,
+    Synced,
+    Offline,
+    Failed,
+    Applying,
+}
 
-impl DeferredSync {
-    const MAX_ATTEMPTS: u8 = 3;
-    pub fn new(session: u64, account: String) -> Self {
-        Self { session, account, attempts: 0, phase: DeferredPhase::Waiting, ticket: 0 }
-    }
-    pub fn queue_with_ticket(&mut self, ticket: u64) -> bool {
-        if self.phase != DeferredPhase::Waiting { return false; }
-        self.ticket = ticket;
-        self.phase = DeferredPhase::Queued;
-        true
-    }
-    #[cfg(test)]
-    pub fn queue(&mut self) -> bool { self.queue_with_ticket(self.ticket.wrapping_add(1)) }
-    pub fn ticket(&self) -> u64 { self.ticket }
-    pub fn queued_for(&self, session: u64, account: &str, ticket: u64) -> bool {
-        self.phase == DeferredPhase::Queued && self.session == session && self.account == account && self.ticket == ticket
-    }
-    pub fn sent_for(&mut self, owner: Option<(u64, &str, u64)>, id: &str) -> bool {
-        let Some((session, account, ticket)) = owner else { return false; };
-        if self.session != session || self.account != account || self.ticket != ticket { return false; }
-        self.sent(id)
-    }
-    pub fn sent(&mut self, id: &str) -> bool {
-        if self.phase != DeferredPhase::Queued { return false; }
-        self.attempts += 1;
-        self.phase = DeferredPhase::Sent(id.to_owned());
-        true
-    }
-    pub fn fail(&mut self, id: Option<&str>) -> bool {
-        let matches = match (&self.phase, id) {
-            (DeferredPhase::Queued, None) => true,
-            (DeferredPhase::Sent(current), Some(id)) => current == id,
-            _ => false,
-        };
-        if !matches { return false; }
-        if id.is_none() { self.attempts += 1; }
-        self.phase = if self.attempts >= Self::MAX_ATTEMPTS { DeferredPhase::Exhausted } else { DeferredPhase::Waiting };
-        true
-    }
-    pub fn exhausted(&self) -> bool { self.phase == DeferredPhase::Exhausted }
-    pub fn retry_manually(&mut self) -> Option<String> {
-        match &self.phase {
-            DeferredPhase::Sent(id) => {
-                let id = id.clone();
-                self.attempts = 0;
-                self.phase = DeferredPhase::Waiting;
-                Some(id)
-            }
-            DeferredPhase::Exhausted => {
-                self.attempts = 0;
-                self.phase = DeferredPhase::Waiting;
-                None
-            }
-            _ => None,
+pub fn remote_save_write_disabled_detail() -> &'static str {
+    "此手环版本已停用远程存档写入；此次操作未执行且不可重试，请使用手环本地存档页面"
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl CloudPhase {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Loading => "loading",
+            Self::SignedOut => "signed-out",
+            Self::Unbound => "unbound",
+            Self::WaitingAuthorization => "waiting-authorization",
+            Self::Idle => "idle",
+            Self::Syncing => "syncing",
+            Self::Synced => "synced",
+            Self::Offline => "offline",
+            Self::Failed => "failed",
+            Self::Applying => "applying",
         }
     }
-    pub fn handoff(&mut self, id: &str) -> bool {
-        self.fail(Some(id))
+}
+
+pub struct AuthorizationState<'a> {
+    pub phase: &'a mut CloudPhase,
+    pub running: &'a mut bool,
+    pub challenge: &'a mut Option<(String, String)>,
+    pub code: &'a mut String,
+    pub expires_at: &'a mut String,
+    pub detail: &'a mut String,
+}
+
+impl AuthorizationState<'_> {
+    pub fn authorization_ready(
+        &mut self,
+        challenge: String,
+        secret: String,
+        command: String,
+        expires_at: String,
+    ) {
+        *self.challenge = Some((challenge, secret));
+        *self.code = command;
+        *self.expires_at = expires_at;
+        *self.phase = CloudPhase::WaitingAuthorization;
+        *self.detail = "请在 QQ 群发送授权命令，批准后返回领取凭证".into();
+        *self.running = false;
     }
-    pub fn defer_reply(&mut self, id: &str) {
-        if self.accepts(id) { self.phase = DeferredPhase::Waiting; }
+
+    pub fn begin_check(&mut self) -> bool {
+        if *self.running {
+            return false;
+        }
+        *self.running = true;
+        true
     }
-    pub fn accepts(&self, id: &str) -> bool { matches!(&self.phase, DeferredPhase::Sent(current) if current == id) }
-    pub fn ready(&self, session: u64, account: &str, connected: bool, bound: bool, revision_supported: bool, gate_busy: bool) -> bool {
-        self.session == session && self.account == account && !account.is_empty()
-            && connected && bound && revision_supported && !gate_busy
+
+    pub fn pending(&mut self) {
+        *self.running = false;
+        *self.phase = CloudPhase::WaitingAuthorization;
+        *self.detail = "等待 QQ 批准，发送命令后请再次领取".into();
+    }
+
+    pub fn finish_check(&mut self, bound: bool) {
+        *self.running = false;
+        *self.phase = if bound {
+            CloudPhase::Idle
+        } else {
+            CloudPhase::Unbound
+        };
+    }
+
+    pub fn redeemed(&mut self) {
+        *self.challenge = None;
+        self.code.clear();
+        self.expires_at.clear();
+    }
+
+    pub fn invalid_redemption(&mut self) {
+        *self.challenge = None;
+        self.code.clear();
+        self.expires_at.clear();
+        *self.running = false;
+        *self.phase = CloudPhase::Failed;
+        *self.detail = "领取结果无效，请重新授权".into();
     }
 }
 
-pub fn pop_valid_operation<T>(queue: &mut std::collections::VecDeque<T>, mut valid: impl FnMut(&T) -> bool) -> Option<T> {
-    while let Some(operation) = queue.pop_front() {
-        if valid(&operation) { return Some(operation); }
+pub fn persist_replacement<T: Clone, E>(
+    current: &mut T,
+    prepare: impl FnOnce(&mut T) -> Result<(), E>,
+    persist: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut next = current.clone();
+    prepare(&mut next)?;
+    persist(&next)?;
+    *current = next;
+    Ok(())
+}
+
+pub fn redeemed_credential(response: &Value) -> Option<&str> {
+    response
+        .get("credential")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() >= 32)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RedeemFailure {
+    Pending,
+    Invalid,
+    LegacyDeviceConflict,
+    Other,
+}
+
+pub fn redeem_failure(status: u16, code: &str) -> RedeemFailure {
+    match (status, code) {
+        (409, "authorization_pending") => RedeemFailure::Pending,
+        (409, "legacy_device_conflict") => RedeemFailure::LegacyDeviceConflict,
+        (400, "invalid_authorization") => RedeemFailure::Invalid,
+        _ => RedeemFailure::Other,
     }
-    None
 }
-
-pub struct RedeemGuard<F: FnOnce()> {
-    cleanup: Option<F>,
-}
-
-impl<F: FnOnce()> RedeemGuard<F> {
-    pub fn new(cleanup: F) -> Self { Self { cleanup: Some(cleanup) } }
-    pub fn disarm(&mut self) { self.cleanup = None; }
-}
-
-impl<F: FnOnce()> Drop for RedeemGuard<F> {
-    fn drop(&mut self) {
-        if let Some(cleanup) = self.cleanup.take() { cleanup(); }
-    }
-}
-
-pub fn write_locked<T, E>(state: &std::sync::Mutex<T>, write: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
-    let guard = state.lock().unwrap_or_else(|error| error.into_inner());
-    write(&guard)
-}
-
-pub fn legacy_device_conflict(status: u16, code: &str) -> bool {
-    status == 409 && code == "legacy_device_conflict"
-}
-
-pub const SCHEMA: u32 = 1;
+/// 星光云端最多接收 20 个活跃手动槽；自动槽和删除记录另计。
 pub const MAX_MANUAL_SLOTS: usize = 20;
 pub const MAX_TOMBSTONES: usize = 200;
 pub const MAX_SAVE_BYTES: usize = 256 * 1024;
@@ -194,7 +214,7 @@ impl CloudDocument {
             return Err("自动存档记录无效".into());
         }
         let mut ids = BTreeSet::new();
-        let mut active = 0;
+        let mut active_manual = 0;
         let mut deleted = 0;
         for record in self.auto.iter().chain(&self.slots) {
             if record.id.is_empty()
@@ -219,7 +239,9 @@ impl CloudDocument {
                         && serde_json::to_vec(save)
                             .is_ok_and(|bytes| bytes.len() <= MAX_SLOT_BYTES) =>
                 {
-                    active += 1
+                    if record.id != "auto" {
+                        active_manual += 1;
+                    }
                 }
                 _ => return Err("云存档内容或删除记录无效".into()),
             }
@@ -229,7 +251,7 @@ impl CloudDocument {
                 return Err("auto 不能用于手动槽".into());
             }
         }
-        if active > MAX_MANUAL_SLOTS + usize::from(self.auto.is_some()) {
+        if active_manual > MAX_MANUAL_SLOTS {
             return Err("活跃手动存档超过 20 槽".into());
         }
         if deleted > MAX_TOMBSTONES {
@@ -246,6 +268,94 @@ impl CloudDocument {
     }
 }
 
+pub fn parse_remote_document(value: &Value) -> Result<CloudDocument, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "云存档文档格式错误".to_string())?;
+    if !object.contains_key("schema")
+        || !object.contains_key("auto")
+        || !object.get("slots").is_some_and(Value::is_array)
+    {
+        return Err("云存档文档缺少必需字段".into());
+    }
+    let document: CloudDocument =
+        serde_json::from_value(value.clone()).map_err(|_| "云存档文档格式错误".to_string())?;
+    document.validate()?;
+    Ok(document)
+}
+
+pub fn validate_put_response(
+    value: &Value,
+    expected_revision: u64,
+    submitted: &CloudDocument,
+) -> Result<(), String> {
+    let revision = value
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "云存档写入响应缺少修订号".to_string())?;
+    if Some(revision) != expected_revision.checked_add(1) {
+        return Err("云存档写入响应修订号不匹配".into());
+    }
+    if value
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_time)
+        .is_none()
+    {
+        return Err("云存档写入响应更新时间无效".into());
+    }
+    let document = value
+        .get("document")
+        .ok_or_else(|| "云存档写入响应缺少文档".to_string())?;
+    let document = parse_remote_document(document)?;
+    if &document != submitted {
+        return Err("云存档写入响应文档与提交内容不一致".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod remote_document_tests {
+    use super::{CloudDocument, parse_remote_document, validate_put_response};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn remote_documents_require_all_envelope_fields() {
+        assert!(parse_remote_document(&json!({"schema":1,"auto":null,"slots":[]})).is_ok());
+        assert!(parse_remote_document(&json!({"schema":1,"slots":[]})).is_err());
+        assert!(parse_remote_document(&json!({"schema":1,"auto":null})).is_err());
+        assert!(parse_remote_document(&json!({"schema":1,"auto":null,"slots":{}})).is_err());
+    }
+
+    #[test]
+    fn put_response_requires_next_revision_and_submitted_document() {
+        let document = CloudDocument::empty();
+        let response = json!({
+            "revision": 5,
+            "updatedAt": "2026-11-29T00:00:00.000Z",
+            "document": {"schema":1,"auto":null,"slots":[]}
+        });
+        assert!(validate_put_response(&response, 4, &document).is_ok());
+        assert!(validate_put_response(&response, 3, &document).is_err());
+        for (field, invalid) in [
+            ("revision", json!("5")),
+            ("revision", Value::Null),
+            ("updatedAt", json!("now")),
+            ("document", json!({"schema":1,"auto":null})),
+            (
+                "document",
+                json!({"schema":1,"auto":null,"slots":[{
+                    "id":"slot-1","updatedAt":"2026-11-29T00:00:00.000Z","save":{"chapterNumber":0}
+                }]}),
+            ),
+        ] {
+            let mut invalid_response = response.clone();
+            invalid_response[field] = invalid;
+            assert!(validate_put_response(&invalid_response, 4, &document).is_err());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BandSnapshot {
     #[serde(default)]
@@ -256,18 +366,75 @@ pub struct BandSnapshot {
     pub slots: Vec<Value>,
 }
 
-pub(crate) const MAX_SYNC_CONFLICT_RETRIES: u8 = 3;
-
-pub(crate) fn band_contents_match(left: &BandSnapshot, right: &BandSnapshot) -> bool {
+pub fn band_contents_match(left: &BandSnapshot, right: &BandSnapshot) -> bool {
     left.auto_save == right.auto_save && left.slots == right.slots
 }
 
-pub(crate) fn take_sync_conflict_retry(retries: &mut u8) -> bool {
-    if *retries >= MAX_SYNC_CONFLICT_RETRIES {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+pub enum BandConfirmation {
+    Complete,
+    Write,
+    Retry,
+    Failed,
+}
+
+pub fn confirm_band(
+    source: &BandSnapshot,
+    target: &BandSnapshot,
+    current: &BandSnapshot,
+    written: bool,
+) -> BandConfirmation {
+    if band_contents_match(target, current) {
+        BandConfirmation::Complete
+    } else if written {
+        BandConfirmation::Failed
+    } else if band_contents_match(source, current) {
+        BandConfirmation::Write
+    } else {
+        BandConfirmation::Retry
     }
-    *retries += 1;
-    true
+}
+
+#[cfg(test)]
+mod band_confirmation_tests {
+    use super::{BandConfirmation, BandSnapshot, confirm_band};
+    use serde_json::json;
+
+    fn snapshot(revision: u64, slot: i64) -> BandSnapshot {
+        BandSnapshot {
+            revision,
+            auto_save: None,
+            slots: vec![json!({"slot": slot})],
+        }
+    }
+
+    #[test]
+    fn confirms_target_without_treating_revision_as_content() {
+        assert_eq!(
+            confirm_band(&snapshot(1, 1), &snapshot(2, 2), &snapshot(9, 2), false),
+            BandConfirmation::Complete
+        );
+    }
+
+    #[test]
+    fn writes_merged_target_only_when_source_is_unchanged() {
+        assert_eq!(
+            confirm_band(&snapshot(1, 1), &snapshot(2, 2), &snapshot(4, 1), false),
+            BandConfirmation::Write
+        );
+        assert_eq!(
+            confirm_band(&snapshot(1, 1), &snapshot(2, 2), &snapshot(4, 3), false),
+            BandConfirmation::Retry
+        );
+    }
+
+    #[test]
+    fn does_not_repeat_a_write_after_failed_post_write_confirmation() {
+        assert_eq!(
+            confirm_band(&snapshot(1, 1), &snapshot(2, 2), &snapshot(4, 1), true),
+            BandConfirmation::Failed
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,6 +466,10 @@ pub struct LocalState {
     /// 本地自动存档相对已同步基线被显式删除；恢复旧云端内容不能把它复活。
     #[serde(default, rename = "autoDeletedAt")]
     pub auto_deleted_at: Option<String>,
+}
+
+pub fn reset_for_account_change(state: &mut LocalState) {
+    *state = LocalState::default();
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -434,20 +605,6 @@ pub fn assign_ids(
     Ok(())
 }
 
-/// 先在副本上生成稳定 ID，只有持久化成功后才把候选状态交给调用方。
-pub fn assign_ids_transactionally(
-    current: &LocalState,
-    band: &BandSnapshot,
-    now_ms: u128,
-    ids: &mut impl CloudIds,
-    persist: impl FnOnce(&LocalState) -> Result<(), String>,
-) -> Result<LocalState, String> {
-    let mut candidate = current.clone();
-    assign_ids(&mut candidate, band, now_ms, ids)?;
-    persist(&candidate)?;
-    Ok(candidate)
-}
-
 fn record_map(document: &CloudDocument) -> BTreeMap<String, SaveRecord> {
     document
         .slots
@@ -514,9 +671,6 @@ pub fn merge(
     ids: &mut impl CloudIds,
 ) -> Result<Merged, String> {
     cloud.validate()?;
-    if local.observed.slots.len() > MAX_MANUAL_SLOTS || band.slots.len() > MAX_MANUAL_SLOTS {
-        return Err("手环手动存档超过 20 槽".into());
-    }
     let mut result = cloud.clone();
     result.schema = SCHEMA;
     let mut used: BTreeSet<String> = cloud.slots.iter().map(|record| record.id.clone()).collect();
@@ -692,15 +846,6 @@ pub fn merge(
     let mut records: Vec<SaveRecord> = merged.into_values().collect();
     records.extend(conflicts.iter().cloned());
     records.sort_by(|left, right| left.id.cmp(&right.id));
-    let active = records
-        .iter()
-        .filter(|record| record.save.is_some())
-        .count();
-    if active > MAX_MANUAL_SLOTS {
-        return Err(format!(
-            "合并后有 {active} 个手动槽，超过 {MAX_MANUAL_SLOTS}；请先整理存档"
-        ));
-    }
     if records
         .iter()
         .filter(|record| record.save.is_none())
@@ -848,260 +993,238 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn connection_and_automatic_sync_do_not_supersede_redeem() {
-        let identity = RedeemIdentity { generation: 7, account: "a".into(), challenge: "c".into(), device: "d".into() };
-        let mut gate = RedeemGate::default();
-        assert!(gate.begin(identity.clone()));
-        assert!(!connection_invalidates_cloud(&gate));
-        assert!(!automatic_cloud_start_allowed(&gate));
-        assert!(gate.matches(&identity));
-        gate.finish(&identity);
-        assert!(connection_invalidates_cloud(&gate));
-        assert!(automatic_cloud_start_allowed(&gate));
-    }
-
-    #[test]
-    fn cancelled_future_releases_only_its_own_redeem_gate() {
-        use std::future::Future;
-        use std::sync::{Arc, Mutex};
-        use std::task::{Context, Poll, Waker};
-        let gate = Arc::new(Mutex::new(RedeemGate::default()));
-        let id = RedeemIdentity { generation: 3, account: "a".into(), challenge: "c".into(), device: "d".into() };
-        assert!(gate.lock().unwrap().begin(id.clone()));
-        let shared = gate.clone();
-        let captured = id.clone();
-        let mut future = Box::pin(async move {
-            let _guard = RedeemGuard::new(move || shared.lock().unwrap().finish(&captured));
-            std::future::pending::<()>().await;
-        });
-        let waker = Waker::noop();
-        assert!(matches!(future.as_mut().poll(&mut Context::from_waker(waker)), Poll::Pending));
-        assert!(gate.lock().unwrap().busy());
-        drop(future);
-        assert!(!gate.lock().unwrap().busy());
-        assert!(gate.lock().unwrap().begin(id));
-    }
-
-    #[test]
-    fn actual_queue_discards_old_ticket_and_preserves_normal_order() {
-        #[derive(Debug, PartialEq, Eq)]
-        enum Operation { Normal(u8), Deferred(u64) }
-        let mut pending = DeferredSync::new(3, "a".into());
-        assert!(pending.queue_with_ticket(1));
-        assert!(pending.fail(None));
-        assert!(pending.queue_with_ticket(2));
-        let mut queue = std::collections::VecDeque::from([Operation::Deferred(1), Operation::Normal(4), Operation::Deferred(2), Operation::Normal(5)]);
-        let pop = |queue: &mut std::collections::VecDeque<Operation>| {
-            pop_valid_operation(queue, |op| match op {
-                Operation::Deferred(ticket) => pending.queued_for(3, "a", *ticket),
-                Operation::Normal(_) => true,
-            })
+    fn authorization_transitions_allow_pending_approval_and_binding_check() {
+        let (mut phase, mut running, mut challenge, mut code, mut expiry, mut detail) = (
+            CloudPhase::Loading,
+            true,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        let mut state = AuthorizationState {
+            phase: &mut phase,
+            running: &mut running,
+            challenge: &mut challenge,
+            code: &mut code,
+            expires_at: &mut expiry,
+            detail: &mut detail,
         };
-        assert_eq!(pop(&mut queue), Some(Operation::Normal(4)));
-        assert_eq!(pop(&mut queue), Some(Operation::Deferred(2)));
-        assert_eq!(pop(&mut queue), Some(Operation::Normal(5)));
-        assert_eq!(pop(&mut queue), None);
-        let mut queue = std::collections::VecDeque::from([Operation::Deferred(1), Operation::Deferred(2)]);
-        assert_eq!(pop(&mut queue), Some(Operation::Deferred(2)));
+        state.authorization_ready(
+            "id".into(),
+            "secret".into(),
+            "授权code".into(),
+            "expiry".into(),
+        );
+        assert_eq!(*state.phase, CloudPhase::WaitingAuthorization);
+        assert!(!*state.running);
+        assert!(state.begin_check());
+        assert!(!state.begin_check());
+        state.pending();
+        assert_eq!(*state.phase, CloudPhase::WaitingAuthorization);
+        assert!(state.challenge.is_some());
+        assert!(state.begin_check());
+        state.redeemed();
+        state.finish_check(true);
+        assert!(state.challenge.is_none());
+        assert_eq!(*state.phase, CloudPhase::Idle);
+        assert!(!*state.running);
     }
 
     #[test]
-    fn ordinary_inflight_read_cannot_claim_queued_compensation() {
-        use crate::request::{PendingRequest, RequestKind, Slot};
-        let mut slot = Slot::idle();
-        slot.arm(PendingRequest { kind: RequestKind::SaveList, id: "ordinary".into(), payload: String::new(), addr: String::new(), session: 3, attempts: 1, probe: false });
-        let mut pending = DeferredSync::new(3, "a".into());
-        assert!(pending.queue_with_ticket(17));
-        assert!(!pending.sent_for(None, "ordinary"));
-        assert_eq!(pending.retry_manually(), None);
-        assert_eq!(slot.get().unwrap().id, "ordinary");
-        assert!(!pending.accepts("ordinary"));
-        assert!(slot.clear_if_matches("ordinary"));
-        assert!(!pending.sent_for(Some((3, "a", 16)), "stale"));
-        assert!(!pending.sent_for(Some((4, "a", 17)), "wrong-session"));
-        assert!(!pending.sent_for(Some((3, "b", 17)), "wrong-account"));
-        assert!(pending.sent_for(Some((3, "a", 17)), "deferred-17"));
-        assert!(!pending.accepts("ordinary"));
-        assert_eq!(pending.retry_manually().as_deref(), Some("deferred-17"));
-        assert!(pending.queue_with_ticket(18));
-        assert!(!pending.sent_for(Some((3, "a", 17)), "late"));
-        assert!(pending.sent_for(Some((3, "a", 18)), "deferred-18"));
-        assert!(!pending.fail(Some("deferred-17")));
-        assert!(pending.accepts("deferred-18"));
-    }
-
-    #[test]
-    fn handoff_releases_sent_and_limits_repeated_rereads() {
-        for _branch in ["persist_failure", "pending_reread", "reread"] {
-            let mut pending = DeferredSync::new(3, "a".into());
-            for id in ["one", "two", "three"] {
-                assert!(pending.queue());
-                assert!(pending.sent(id));
-                assert!(pending.handoff(id));
-                assert!(!pending.accepts(id));
-            }
-            assert!(pending.exhausted());
-            assert!(!pending.queue());
-            pending.retry_manually();
-            assert!(pending.queue());
+    fn invalid_redemption_resets_state_and_allows_new_authorization() {
+        let (mut phase, mut running, mut challenge, mut code, mut expiry, mut detail) = (
+            CloudPhase::WaitingAuthorization,
+            true,
+            Some(("id".into(), "secret".into())),
+            "command".into(),
+            "expiry".into(),
+            String::new(),
+        );
+        let mut state = AuthorizationState {
+            phase: &mut phase,
+            running: &mut running,
+            challenge: &mut challenge,
+            code: &mut code,
+            expires_at: &mut expiry,
+            detail: &mut detail,
+        };
+        for response in [
+            json!({}),
+            json!({"credential": "short"}),
+            json!({"credential": null}),
+        ] {
+            assert!(redeemed_credential(&response).is_none());
         }
+        assert!(redeemed_credential(&json!({"credential": "x".repeat(32)})).is_some());
+        state.invalid_redemption();
+        assert_eq!(*state.phase, CloudPhase::Failed);
+        assert!(!*state.running);
+        assert!(state.challenge.is_none());
+        assert!(state.code.is_empty() && state.expires_at.is_empty());
+        assert!(state.begin_check());
+        state.authorization_ready(
+            "new-id".into(),
+            "new-secret".into(),
+            "new-command".into(),
+            "new-expiry".into(),
+        );
+        assert_eq!(*state.phase, CloudPhase::WaitingAuthorization);
+        assert!(!*state.running);
     }
 
     #[test]
-    fn manual_wake_preserves_queued_and_unrelated_requests() {
-        let mut pending = DeferredSync::new(3, "a".into());
-        assert!(pending.queue());
-        assert_eq!(pending.retry_manually(), None);
-        assert!(!pending.queue());
-        assert!(pending.sent("compensation"));
-        assert_eq!(pending.retry_manually().as_deref(), Some("compensation"));
-        let mut slot = crate::request::Slot::idle();
-        slot.arm(crate::request::PendingRequest { kind: crate::request::RequestKind::SaveList, id: "ordinary".into(), payload: String::new(), addr: String::new(), session: 3, attempts: 1, probe: false });
-        assert!(!slot.clear_if_matches("compensation"));
-        assert_eq!(slot.get().unwrap().id, "ordinary");
-        assert!(pending.queue());
+    fn switching_account_treats_band_slots_as_new_for_empty_cloud() {
+        let band = snapshot(&[1, 2]);
+        let mut state = local(&[1, 2], 1000);
+        let merged_a = merge(&state, &band, &CloudDocument::empty(), 1000, &mut Ids(10)).unwrap();
+        state = accepted(&state, &merged_a);
+        reset_for_account_change(&mut state);
+        assign_ids(&mut state, &band, 2000, &mut Ids(100)).unwrap();
+        let merged_b = merge(&state, &band, &CloudDocument::empty(), 3000, &mut Ids(200)).unwrap();
+        assert_eq!(merged_b.band.slots, band.slots);
+        assert_eq!(merged_b.document.slots.len(), 2);
+        assert!(
+            merged_b
+                .document
+                .slots
+                .iter()
+                .all(|record| record.save.is_some())
+        );
     }
 
     #[test]
-    fn deferred_read_lifecycle_retries_failures_and_rejects_stale_responses() {
-        let mut pending = DeferredSync::new(12, "a".into());
-        assert!(pending.queue());
-        assert!(!pending.queue());
-        assert!(pending.fail(None));
-        assert!(pending.queue());
-        assert!(pending.sent("first"));
-        assert!(!pending.fail(Some("old")));
-        assert!(pending.accepts("first"));
-        assert!(pending.fail(Some("first")));
-        assert!(pending.queue());
-        assert!(pending.sent("second"));
-        assert!(!pending.accepts("first"));
-        assert!(pending.fail(Some("second")));
-        assert!(pending.exhausted());
-        assert!(!pending.queue());
-        assert_eq!(pending.retry_manually(), None);
-        assert!(pending.queue());
-        assert!(pending.sent("third"));
-        assert!(pending.accepts("third"));
-        pending.defer_reply("third");
-        assert!(pending.queue());
+    fn disabled_remote_write_message_states_no_write_and_local_next_step() {
+        let detail = remote_save_write_disabled_detail();
+        assert!(detail.contains("已停用远程存档写入"));
+        assert!(detail.contains("此次操作未执行且不可重试"));
+        assert!(detail.contains("手环本地存档页面"));
     }
 
     #[test]
-    fn deferred_send_cancellation_and_manual_wake_keep_identity() {
-        use std::sync::{Arc, Mutex};
-        let pending = Arc::new(Mutex::new(DeferredSync::new(3, "a".into())));
-        assert!(pending.lock().unwrap().queue());
-        assert!(pending.lock().unwrap().sent("request"));
-        let shared = pending.clone();
-        let guard = RedeemGuard::new(move || { shared.lock().unwrap().fail(Some("request")); });
-        drop(guard);
-        let mut state = pending.lock().unwrap();
-        assert!(!state.ready(4, "a", true, true, true, false));
-        assert!(!state.ready(3, "b", true, true, true, false));
-        assert!(state.queue());
-        assert!(state.sent("retry"));
-        assert_eq!(state.retry_manually().as_deref(), Some("retry"));
-        assert!(!state.accepts("retry"));
-        assert!(state.queue());
-    }
-
-    #[test]
-    fn deferred_sync_waits_for_gate_and_valid_account_and_connection() {
-        let pending = DeferredSync::new(9, "account".into());
-        assert!(!pending.ready(9, "account", true, true, true, true));
-        assert!(pending.ready(9, "account", true, true, true, false));
-        assert!(!pending.ready(10, "account", true, true, true, false));
-        assert!(!pending.ready(9, "other", true, true, true, false));
-        assert!(!pending.ready(9, "account", false, true, true, false));
-        assert!(!pending.ready(9, "account", true, false, true, false));
-        assert!(!pending.ready(9, "account", true, true, false, false));
-    }
-
-    #[test]
-    fn deferred_sync_survives_cancel_or_failure_until_authorization_recovers() {
-        let pending = DeferredSync::new(1, "a".into());
-        let mut gate = RedeemGate::default();
-        let identity = RedeemIdentity { generation: 1, account: "a".into(), challenge: "c".into(), device: "d".into() };
-        assert!(gate.begin(identity.clone()));
-        assert!(!pending.ready(1, "a", true, false, true, gate.busy()));
-        gate.finish(&identity);
-        assert!(!pending.ready(1, "a", true, false, true, gate.busy()));
-        assert!(pending.ready(1, "a", true, true, true, gate.busy()));
-    }
-
-    #[test]
-    fn old_cancelled_guard_cannot_release_a_new_redeem() {
-        use std::sync::{Arc, Mutex};
-        let gate = Arc::new(Mutex::new(RedeemGate::default()));
-        let first = RedeemIdentity { generation: 1, account: "a".into(), challenge: "c".into(), device: "d".into() };
-        let second = RedeemIdentity { generation: 2, ..first.clone() };
-        assert!(gate.lock().unwrap().begin(first.clone()));
-        let shared = gate.clone();
-        let identity = first.clone();
-        let guard = RedeemGuard::new(move || shared.lock().unwrap().finish(&identity));
-        gate.lock().unwrap().finish(&first);
-        assert!(gate.lock().unwrap().begin(second.clone()));
-        drop(guard);
-        assert!(gate.lock().unwrap().matches(&second));
-    }
-
-    #[test]
-    fn redeem_gate_serializes_and_rejects_stale_success_or_conflict() {
-        let first = RedeemIdentity { generation: 1, account: "a".into(), challenge: "c1".into(), device: "d1".into() };
-        let second = RedeemIdentity { generation: 2, account: "a".into(), challenge: "c2".into(), device: "d2".into() };
-        for _response in ["success", "conflict"] {
-            let mut gate = RedeemGate::default();
-            assert!(gate.begin(first.clone()));
-            assert!(!gate.begin(second.clone()));
-            assert!(gate.matches(&first));
-            gate.finish(&first);
-            assert!(gate.begin(second.clone()));
-            assert!(!gate.matches(&first));
-            gate.finish(&first);
-            assert!(gate.matches(&second));
-            gate.finish(&second);
-            assert!(!gate.busy());
-        }
-    }
-
-    #[test]
-    fn locked_writes_cannot_publish_an_old_snapshot_after_new_state() {
+    fn delayed_save_reads_latest_state_after_marker_and_account_switch() {
         use std::sync::{Arc, Mutex, mpsc};
-        let state = Arc::new(Mutex::new(1));
-        let disk = Arc::new(Mutex::new(Vec::new()));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let s = state.clone();
-        let d = disk.clone();
-        let first = std::thread::spawn(move || {
-            write_locked(&s, |value| -> Result<(), ()> {
-                entered_tx.send(()).unwrap();
-                resume_rx.recv().unwrap();
-                d.lock().unwrap().push(*value);
-                Ok(())
-            }).unwrap();
+        use std::thread;
+        let state = Arc::new(Mutex::new(
+            json!({"accountId":"A", "credential":"old", "recoveryRequired":false, "local":{"baseline":"A"}}),
+        ));
+        let disk = Arc::new(Mutex::new(serde_json::Value::Null));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let worker_disk = Arc::clone(&disk);
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let latest = worker_state.lock().unwrap();
+            *worker_disk.lock().unwrap() = latest.clone();
         });
-        entered_rx.recv().unwrap();
-        let s = state.clone();
-        let d = disk.clone();
-        let second = std::thread::spawn(move || {
-            *s.lock().unwrap() = 2;
-            write_locked(&s, |value| -> Result<(), ()> { d.lock().unwrap().push(*value); Ok(()) }).unwrap();
-        });
-        resume_tx.send(()).unwrap();
-        first.join().unwrap();
-        second.join().unwrap();
-        assert_eq!(*disk.lock().unwrap(), vec![1, 2]);
+        ready_rx.recv().unwrap();
+        {
+            let mut latest = state.lock().unwrap();
+            latest["credential"] = json!("");
+            latest["recoveryRequired"] = json!(true);
+            latest["accountId"] = json!("B");
+            latest["local"]["baseline"] = json!(null);
+            *disk.lock().unwrap() = latest.clone();
+        }
+        go_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let restarted = disk.lock().unwrap();
+        assert_eq!(restarted["accountId"], "B");
+        assert_eq!(restarted["credential"], "");
+        assert_eq!(restarted["recoveryRequired"], true);
+        assert!(restarted["local"]["baseline"].is_null());
     }
 
     #[test]
-    fn legacy_rotation_only_for_exact_conflict() {
-        assert!(legacy_device_conflict(409, "legacy_device_conflict"));
-        assert!(!legacy_device_conflict(409, "authorization_pending"));
-        assert!(!legacy_device_conflict(401, "legacy_device_conflict"));
-        assert!(!legacy_device_conflict(409, "other"));
-        assert!(!legacy_device_conflict(500, "legacy_device_conflict"));
+    fn recovery_marker_survives_restart_and_failed_rotation() {
+        let mut disk = json!({"deviceId":"old", "credential":"old-token", "recoveryRequired":false, "local":{"baseline":{"revision":7}}});
+        let mut state = disk.clone();
+        let prepared: Result<(), &str> = persist_replacement(
+            &mut state,
+            |next| {
+                next["credential"] = json!("");
+                next["recoveryRequired"] = json!(true);
+                Ok(())
+            },
+            |next| {
+                disk = next.clone();
+                Ok(())
+            },
+        );
+        assert!(prepared.is_ok());
+        let mut restarted = disk.clone();
+        assert_eq!(restarted["credential"], "");
+        assert_eq!(restarted["recoveryRequired"], true);
+        let failed: Result<(), &str> = persist_replacement(
+            &mut restarted,
+            |next| {
+                next["deviceId"] = json!("new");
+                next["recoveryRequired"] = json!(false);
+                Ok(())
+            },
+            |_| Err("write failed"),
+        );
+        assert!(failed.is_err());
+        assert_eq!(disk["recoveryRequired"], true);
+        assert_eq!(restarted["deviceId"], "old");
+        assert_eq!(disk["local"]["baseline"]["revision"], 7);
+    }
+
+    #[test]
+    fn replacement_is_applied_only_after_persistence_and_preserves_local_state() {
+        let mut current =
+            json!({"deviceId": "old", "credential": "", "local": {"baseline": {"revision": 7}}});
+        let failed: Result<(), &str> = persist_replacement(
+            &mut current,
+            |next| {
+                next["deviceId"] = json!("new");
+                Ok(())
+            },
+            |_| Err("disk failure"),
+        );
+        assert_eq!(failed, Err("disk failure"));
+        assert_eq!(current["deviceId"], "old");
+        assert_eq!(current["local"]["baseline"]["revision"], 7);
+        let ok: Result<(), &str> = persist_replacement(
+            &mut current,
+            |next| {
+                next["deviceId"] = json!("new");
+                Ok(())
+            },
+            |next| {
+                assert_eq!(next["deviceId"], "new");
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(current["deviceId"], "new");
+        assert_eq!(current["credential"], "");
+        assert_eq!(current["local"]["baseline"]["revision"], 7);
+    }
+
+    #[test]
+    fn authorization_redeem_error_branches() {
+        assert_eq!(
+            redeem_failure(409, "authorization_pending"),
+            RedeemFailure::Pending
+        );
+        assert_eq!(
+            redeem_failure(409, "legacy_device_conflict"),
+            RedeemFailure::LegacyDeviceConflict
+        );
+        assert_eq!(
+            redeem_failure(400, "legacy_device_conflict"),
+            RedeemFailure::Other
+        );
+        assert_eq!(
+            redeem_failure(400, "invalid_authorization"),
+            RedeemFailure::Invalid
+        );
+        assert_eq!(redeem_failure(409, "conflict"), RedeemFailure::Other);
+        assert_eq!(redeem_failure(429, "rate_limited"), RedeemFailure::Other);
+        assert_eq!(redeem_failure(0, "network_error"), RedeemFailure::Other);
     }
 
     struct Ids(u32);
@@ -1127,32 +1250,6 @@ mod tests {
         assign_ids(&mut state, &band, at, &mut Ids(0)).unwrap();
         state
     }
-
-    #[test]
-    fn failed_identity_persistence_does_not_publish_candidate_state() {
-        let current = LocalState::default();
-        let band = snapshot(&[7]);
-        let mut ids = Ids(0);
-        let mut candidate_was_persisted = false;
-
-        let result = assign_ids_transactionally(
-            &current,
-            &band,
-            1000,
-            &mut ids,
-            |candidate| {
-                candidate_was_persisted = candidate.observed == band
-                    && candidate.slots.len() == 1
-                    && candidate.slots[0].id.starts_with("slot:");
-                Err("disk unavailable".into())
-            },
-        );
-
-        assert_eq!(result.unwrap_err(), "disk unavailable");
-        assert!(candidate_was_persisted, "persist sees the assigned candidate");
-        assert_eq!(current, LocalState::default());
-    }
-
     fn record(id: &str, scene: u64, at: u128) -> SaveRecord {
         SaveRecord {
             id: id.into(),
@@ -1160,71 +1257,6 @@ mod tests {
             deleted_at: None,
             save: Some(save(scene)),
         }
-    }
-
-    #[test]
-    fn remote_only_save_requires_applying_merged_band_snapshot() {
-        let mut band = snapshot(&[]);
-        band.revision = 7;
-        let remote = CloudDocument {
-            schema: SCHEMA,
-            auto: None,
-            slots: vec![record("slot:remote", 2, 2000)],
-        };
-        let merged = merge(&LocalState::default(), &band, &remote, 3000, &mut Ids(0)).unwrap();
-
-        assert_eq!(merged.band.revision, band.revision);
-        assert_eq!(merged.band.slots, vec![save(2)]);
-        assert!(!band_contents_match(&band, &merged.band));
-    }
-
-    #[test]
-    fn revision_conflict_remerges_latest_band_without_replaying_stale_target() {
-        let mut empty_band = snapshot(&[]);
-        empty_band.revision = 7;
-        let remote = CloudDocument {
-            schema: SCHEMA,
-            auto: None,
-            slots: vec![record("slot:remote", 2, 2000)],
-        };
-        let initial = merge(
-            &LocalState::default(),
-            &empty_band,
-            &remote,
-            3000,
-            &mut Ids(0),
-        )
-        .unwrap();
-        let mut retries = 0;
-        assert!(
-            take_sync_conflict_retry(&mut retries),
-            "CAS rejection starts a bounded reread"
-        );
-
-        let mut latest_band = snapshot(&[1]);
-        latest_band.revision = 8;
-        let mut latest_local = LocalState::default();
-        assign_ids(&mut latest_local, &latest_band, 4000, &mut Ids(100)).unwrap();
-
-        let remerged = merge(
-            &latest_local,
-            &latest_band,
-            &initial.document,
-            5000,
-            &mut Ids(200),
-        )
-        .unwrap();
-
-        assert_eq!(remerged.band.revision, latest_band.revision);
-        assert!(remerged.band.slots.contains(&save(1)));
-        assert!(remerged.band.slots.contains(&save(2)));
-        assert!(!band_contents_match(&initial.band, &remerged.band));
-
-        for _ in 1..MAX_SYNC_CONFLICT_RETRIES {
-            assert!(take_sync_conflict_retry(&mut retries));
-        }
-        assert!(!take_sync_conflict_retry(&mut retries));
-        assert_eq!(retries, MAX_SYNC_CONFLICT_RETRIES);
     }
 
     #[test]
@@ -1477,6 +1509,14 @@ mod tests {
                 .as_ref()
                 .is_some_and(|save| save["packScene"] == 4)
         }));
+    }
+
+    #[test]
+    fn more_than_twenty_slots_are_rejected_for_cafestella() {
+        let scenes: Vec<u64> = (1..=21).collect();
+        let state = local(&scenes, 1000);
+        let band = snapshot(&scenes);
+        assert!(merge(&state, &band, &CloudDocument::empty(), 1000, &mut Ids(100)).is_err());
     }
 
     #[test]

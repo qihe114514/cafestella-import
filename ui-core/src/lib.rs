@@ -13,7 +13,6 @@
 mod actions;
 mod errors;
 mod fixture;
-mod glass;
 mod node;
 mod pages;
 mod saves;
@@ -21,19 +20,25 @@ mod snapshot;
 mod theme;
 
 pub use actions::{Action, RefreshPlan, RefreshStep, parse as parse_action, refresh_steps};
+pub const BAND_RECOVERY_TITLE: &str = "未收到手环回应";
+pub const BAND_RECOVERY_HINT: &str = "请先确认手环上的《星光咖啡馆与死神之蝶》已打开。若仍无法通信，请从系统后台划掉 AstroBox，再重新打开。";
+/// 「打开控制面板」按钮的动作 id。
+pub fn open_panel_id() -> &'static str {
+    actions::OPEN_PANEL
+}
 pub use errors::{ErrorCode, ErrorView};
 pub use node::{Node, Tag};
 #[cfg(not(target_arch = "wasm32"))]
 pub use saves::BAND_SAVES_FIXTURE_PATH;
-pub use saves::{BAND_SAVES_FIXTURE, BandSaves, band_envelope, band_rows};
+pub use saves::{BAND_SAVES_FIXTURE, BandSaves, band_envelope, band_envelope_for, band_rows};
 pub use snapshot::{
-    CHUNK_OPTIONS, DeviceView, InstalledView, Limits, LogFilter, LogLevel, LogLine, MAX_SLOTS,
-    ModeParams, PackView, Page, ReadingStatsView, RecentDayView, ResumeView, SaveError,
-    SaveExportView, SaveImportView, SaveSlotView, SessionStage, Snapshot, StatusKind, TransferMode,
-    TransferView, auto_save_row, chunk_label, manual_save_count, missing_save_count,
+    CHUNK_OPTIONS, DeviceView, InitialSyncView, InstalledView, Limits, LogFilter, LogLevel,
+    LogLine, MAX_SLOTS, ModeParams, PackView, Page, ReadingStatsView, RecentDayView, ResumeView,
+    SaveError, SaveExportView, SaveImportView, SaveSlotView, SessionStage, Snapshot, StatusKind,
+    TransferMode, TransferView, auto_save_row, chunk_label, manual_save_count, missing_save_count,
 };
 pub use theme::PRESS_TIMEOUT_MS;
-pub use theme::{civil_from_days, format_time_ms, chapter_line};
+pub use theme::{civil_from_days, format_time_ms};
 
 use serde_json::{Value, json};
 
@@ -66,14 +71,17 @@ pub fn to_json(snapshot: &Snapshot) -> String {
 /// 那张卡只在这个状态下出现，而它正是用户实机截图报上来的地方（同一件事被说了两遍、一红一黄）。
 /// 预览里必须能直接看到修好的样子，否则每次都得靠「装到真机上碰运气」才发现回归。
 pub fn preview_all(snapshot: &Snapshot) -> String {
-    let mut pages: Vec<Value> = Page::ALL
-        .into_iter()
-        .map(|page| {
-            let mut one = snapshot.clone();
-            one.page = page;
-            json!({ "name": page.label(), "tree": build(&one).to_json() })
-        })
-        .collect();
+    // 引导页排在最前：它是**默认主面板**，用户装完之后第一眼看到的就是它。
+    // 只导出五页原生界面等于把最重要的一屏漏在验收之外。
+    let mut pages: Vec<Value> = Vec::new();
+    let landing = snapshot.clone();
+    pages.push(json!({ "name": LANDING_VIEW_NAME, "tree": build(&landing).to_json() }));
+
+    pages.extend(Page::ALL.into_iter().map(|page| {
+        let mut one = snapshot.clone();
+        one.page = page;
+        json!({ "name": page.label(), "tree": build(&one).to_json() })
+    }));
     // 通道被版本卡住的那一版存档页：手环没回 hello-ok，所以协议是 None、
     // 「版本过旧」那张卡出现（结论 + 怎么办各一句）。样本里的其余状态照旧。
     let mut blocked = snapshot.clone();
@@ -125,16 +133,18 @@ pub const CHECKING_VIEW_NAME: &str = "推送（断点查询中）";
 pub const LEGACY_VIEW_NAME: &str = "推送（游戏旧版）";
 /// 预览文档里「手环上是 1.x 旧版游戏」的存档页视图名。
 pub const LEGACY_SAVES_VIEW_NAME: &str = "存档（游戏旧版）";
+/// 引导页（默认主面板）的视图名。它不是五页之一，由 `preview_all` 单独插在最前。
+pub const LANDING_VIEW_NAME: &str = "主面板（引导页）";
 
 // ------------------------------------------------------------------ 预览样本
 
-/// 资源包表在仓库里的位置（测试与预览的当前目录是 ui-core/）。
+/// 章节表在仓库里的位置（测试与预览的当前目录是 ui-core/）。
 #[cfg(not(target_arch = "wasm32"))]
 const INDEX_PATH: &str = "../packs/index.json";
 
 /// 预览/测试用的样本快照。
 ///
-/// 资源包表**直接读真实生成的 `packs/index.json`**，所以截图看到的列表、
+/// 章节表**直接读真实生成的 `packs/index.json`**，所以截图看到的列表、
 /// 时长、体积与插件里发出去的一模一样 —— 不会出现「预览很美、真机数据不同」这种事。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn demo() -> Snapshot {
@@ -147,23 +157,24 @@ pub fn demo() -> Snapshot {
     let received = total / 3;
     // 先把借用出来的值变成自有数据，再把 library 移进快照里。
     let active = library
-        .first()
-        .map_or_else(|| "补全资源包".to_string(), |pack| pack.title.clone());
-    let resume = library.first().map(|pack| ResumeView {
-        pack_id: pack.id.clone(),
-        chapter: pack.title.clone(),
-        percent: 62,
-        received: pack.bytes * 62 / 100,
-        total: pack.bytes,
-        files_done: 17,
-        resume_from: 28,
-    });
+        .iter()
+        .find(|pack| pack.number == 4)
+        .map_or_else(|| "结灯线".to_string(), |pack| pack.title.clone());
+    let resume = library
+        .iter()
+        .find(|pack| pack.number == 3)
+        .map(|pack| ResumeView {
+            pack_id: pack.id.clone(),
+            chapter: pack.title.clone(),
+            percent: 62,
+            received: pack.bytes * 62 / 100,
+            total: pack.bytes,
+            files_done: 17,
+            resume_from: 28,
+        });
 
     Snapshot {
-        native_ui: true,
-        probe_send_failed: false,
-        panel_probe_pending: false,
-        // 预览夹具：展示「已连上、资源包清单也拿到了」这一档（分段条 6/7），
+        // 预览夹具：展示「已连上、章节列表也拿到了」这一档（分段条 6/7），
         // 这样界面树导出后能直接看到进度条的点亮效果。
         stage: SessionStage::CatalogReady,
         error: None,
@@ -189,26 +200,36 @@ pub fn demo() -> Snapshot {
             chunks_done: 41,
             chunks_total: 109,
             speed_kbps: 128.4,
+            average_speed_kbps: 120.0,
             rtt_ms: 42,
             retries: 1,
             resumed: false,
-            ready: false,
+            ready: true,
             started: true,
             stalled: false,
-            chunk_bytes: 8192,
+            chunk_bytes: 16384,
         }),
-        verifying_install: false,
+        transfer_recovery_hint: false,
+        panel_preflight: None,
+        panel_preflight_error: None,
+        panel_can_open_without_probe: false,
         resume,
         resume_checking: false,
+        saves_cached: false,
+        stats_cached: false,
+        initial_sync: None,
         cache_bytes: 462_848,
         cache_files: 17,
         chunk_bytes: 16384,
         transfer_mode: TransferMode::Steady,
         turbo_blocked: String::new(),
         queue: Vec::new(),
-        status: "已连接《星光咖啡馆与死神之蝶》，资源包清单已读取".into(),
+        catalog_ready: true,
+        verifying_pack: None,
+        verify_missing: false,
+        restart_pack: None,
+        status: "已连接《星光咖啡馆与死神之蝶》，章节列表已同步".into(),
         status_kind: StatusKind::Good,
-        auto_launch: true,
         hover: None,
         // 预览里让「重新连接」保持按下态，好让库那套按压反馈在截图上看得见。
         pressed: Some("connect".into()),
@@ -231,14 +252,29 @@ pub fn demo() -> Snapshot {
             verified: true,
         }),
         save_import: None,
+        pending_current_save: None,
         cloud_phase: "synced".into(),
-        cloud_detail: "云端与手环已同步（预览样本）".into(),
+        cloud_detail: "云端与手环已同步".into(),
         cloud_migration_pending: false,
-        cloud_migration_ready: false,
-        cloud_account_name: "预览玩家".into(),
-        cloud_qq: "12***89".into(),
+        cloud_qq_name: "测试玩家".into(),
+        cloud_qq: "123456789".into(),
+        cloud_account_name: "AstroBox 玩家".into(),
         cloud_code: String::new(),
         cloud_expires_at: String::new(),
+        account_auth: "authorized".into(),
+        devices: vec![DeviceView {
+            name: "小米手环 10".into(),
+            addr: "AA:BB:CC:DD:EE:FF".into(),
+            connected: true,
+            alive: true,
+            probe_attempt: 1,
+            probe_max: 12,
+        }],
+        selected_device: "AA:BB:CC:DD:EE:FF".into(),
+        update_latest: "4.0.0".into(),
+        update_available: false,
+        update_status: "已是最新版本".into(),
+        website: "https://miband.qihe0507.top/".into(),
         stats: Some(demo_stats()),
         stats_error: String::new(),
         stats_supported: true,
@@ -371,7 +407,7 @@ fn demo_version() -> String {
         .unwrap_or_else(|| "未知".into())
 }
 
-/// 读真实的资源包表；读不到就退回到补全资源包样本，保证预览器仍可跑。
+/// 读真实的章节表；读不到就退回到一份 3 章的小样本，保证预览器仍可跑。
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_library() -> Vec<PackView> {
     std::fs::read_to_string(INDEX_PATH)
@@ -390,12 +426,11 @@ fn demo_library() -> Vec<PackView> {
                         title: entry["title"].as_str().unwrap_or_default().to_string(),
                         minutes: entry["minutes"].as_u64().unwrap_or_default() as usize,
                         bytes: entry["bytes"].as_u64().unwrap_or_default() as usize,
-                        files: entry["files"].as_u64().unwrap_or_default() as usize,
                         scenes: entry["scenes"].as_u64().unwrap_or_default() as usize,
                         dialogues: entry["dialogues"].as_u64().unwrap_or_default() as usize,
-                        installed: true,
-                        queued: false,
-                        active: false,
+                        installed: index == 0,
+                        queued: index == 1,
+                        active: index == 2,
                     }
                 })
                 .collect()
@@ -407,23 +442,34 @@ fn demo_library() -> Vec<PackView> {
 fn demo_library_fallback() -> Vec<PackView> {
     vec![
         PackView {
-            number: 0,
-            id: "成人资源1".into(),
-            title: "补全资源包".into(),
-            minutes: 0,
-            bytes: 17_009_182,
-            files: 1054,
-            scenes: 0,
-            dialogues: 0,
-            installed: true,
+            number: 1,
+            id: "共通线1·归乡".into(),
+            title: "共通线 第一章·归乡".into(),
+            minutes: 54,
+            bytes: 735_837,
+            scenes: 41,
+            dialogues: 1066,
+            installed: false,
+            queued: false,
+            active: false,
+        },
+        PackView {
+            number: 2,
+            id: "共通线2·转校生".into(),
+            title: "共通线 第二章·转校生".into(),
+            minutes: 57,
+            bytes: 933_961,
+            scenes: 56,
+            dialogues: 1136,
+            installed: false,
             queued: false,
             active: false,
         },
     ]
 }
 
-/// 手环已安装的记录：补全包已安装，外加一条旧版本残留，
-/// 好让设备页的「旧版本残留」提醒在预览里也能看到。
+/// 手环已安装的记录：样本把第一条个人线包视为已装，外加一条真实的旧版本残留
+/// `common-01`，好让设备页的「旧版本残留」提醒在预览里也能看到。
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
     let mut installed: Vec<InstalledView> = library
@@ -433,7 +479,7 @@ fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
             id: pack.id.clone(),
             name: pack.title.clone(),
             bytes: pack.bytes,
-            files: pack.files,
+            files: 20 + pack.number,
             stale: false,
         })
         .collect();
@@ -449,8 +495,8 @@ fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
 
 /// 预览/测试用的存档样本：**手环上的原始对象**（自动存档 + 手动槽），不是算好的界面行。
 ///
-/// [`BAND_SAVES_FIXTURE`] 是本作协议合成夹具，不是本作真机抓包；
-/// 仍走**插件解包回包的同一个函数**（[`band_envelope`]）。
+/// **它就是真机回包**（[`BAND_SAVES_FIXTURE`]）：2026-09 从小米手环 10 上抓下来的
+/// `stella.saves.data` 原文 → 走**插件解包回包的同一个函数**（[`band_envelope`]）。
 /// 界面行（含「未安装」判定）由 `Snapshot::saves()` 用当前已安装章节列表现算，
 /// 与真机上插件每次渲染做的事完全一样。
 ///
@@ -458,8 +504,8 @@ fn demo_installed(library: &[PackView]) -> Vec<InstalledView> {
 /// 不存在「预览很美、真机数据不同」这种事 —— 上一版 bug（界面永远 0 条）恰恰是因为
 /// 两侧各自编样本：插件从外层消息读 `saves`（读不到），预览也自己拼一份（看不出问题）。
 ///
-/// 已安装章节列表由样本自己给（编号 1~4 已装）：手里的这份真机回包三条槽都属于
-/// 第 1 章，所以它们都能读 —— 这也就是手环上当时的真实样子。
+/// 已安装列表由样本单独给出。真机抓包里的三条存档都属于内置共通线，因此即使没有
+/// 个人线包，共通线图片也能从主 RPK 读取。
 /// 解包失败时退回空（预览仍能打开，不会因为夹具坏了整页空白）。
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_saves() -> (Option<Value>, Vec<Value>) {
@@ -475,10 +521,10 @@ fn demo_saves() -> (Option<Value>, Vec<Value>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn demo_logs() -> Vec<LogLine> {
     let raw = [
-        (LogLevel::Info, "INFO Cafestella pack importer loaded"),
+        (LogLevel::Info, "INFO CafeStella pack importer loaded"),
         (
             LogLevel::Info,
-            "INFO supplementary resource packs available count=1 version=\"3.3.7\"",
+            "INFO chapter packs available count=15 version=\"0.2.1\"",
         ),
         (
             LogLevel::Info,
@@ -489,10 +535,10 @@ fn demo_logs() -> Vec<LogLine> {
             "INFO launched watch app package=\"cn.cafestella.qihe\"",
         ),
         (LogLevel::Warn, "WARN probe timeout, retrying attempt=1"),
-        (LogLevel::Info, "INFO handshake ok, installed packs=2"),
+        (LogLevel::Info, "INFO handshake ok, installed packs=5"),
         (
             LogLevel::Info,
-            "INFO begin pack=\"补全资源包\" files=1054 bytes=17009182",
+            "INFO begin pack=\"共通线 第五章·结缘\" files=25 bytes=890362",
         ),
         (LogLevel::Info, "INFO chunk acked index=41 rtt=42ms"),
         (
@@ -535,7 +581,8 @@ mod tests {
     fn preview_export_has_one_entry_per_page() {
         let document: Value =
             serde_json::from_str(&preview_all(&demo())).expect("预览 JSON 必须合法");
-        // 四个页面各一条，外加五张**状态视图**：
+        // 第一张是**引导页**（默认主面板）：用户装完看到的就是它，必须在预览里。
+        // 然后五个页面，外加五张**状态视图**：
         // 「存档（通道不可用）」—— 那张卡只在通道被版本卡住时出现（用户实机报的）；
         // 「推送（断点待续）」/「推送（断点查询中）」—— 传输任务卡的另外两态，
         // 「继续传输」按钮与查询盲区提示正是 v2 重构的核心诉求，必须在预览里看得见；
@@ -543,20 +590,23 @@ mod tests {
         // 只有装着旧版游戏的手环才会出现，没有预览就永远看不到它长什么样。
         assert_eq!(
             document["pages"].as_array().map(Vec::len),
-            Some(Page::ALL.len() + 5)
+            Some(Page::ALL.len() + 6)
         );
-        assert_eq!(document["pages"][0]["name"], "推送");
+        assert_eq!(document["pages"][0]["name"], LANDING_VIEW_NAME);
         assert_eq!(document["pages"][0]["tree"]["tag"], "div");
-        let last = &document["pages"][Page::ALL.len()];
+        assert_eq!(document["pages"][1]["name"], "推送");
+        assert_eq!(document["pages"][1]["tree"]["tag"], "div");
+        let base = Page::ALL.len() + 1;
+        let last = &document["pages"][base];
         assert_eq!(last["name"], BLOCKED_VIEW_NAME);
         assert_eq!(last["tree"]["tag"], "div");
-        let held = &document["pages"][Page::ALL.len() + 1];
+        let held = &document["pages"][base + 1];
         assert_eq!(held["name"], HELD_VIEW_NAME);
-        let checking = &document["pages"][Page::ALL.len() + 2];
+        let checking = &document["pages"][base + 2];
         assert_eq!(checking["name"], CHECKING_VIEW_NAME);
-        let legacy = &document["pages"][Page::ALL.len() + 3];
+        let legacy = &document["pages"][base + 3];
         assert_eq!(legacy["name"], LEGACY_VIEW_NAME);
-        let legacy_saves = &document["pages"][Page::ALL.len() + 4];
+        let legacy_saves = &document["pages"][base + 4];
         assert_eq!(legacy_saves["name"], LEGACY_SAVES_VIEW_NAME);
     }
 
@@ -583,43 +633,49 @@ mod tests {
         }
     }
 
-    /// 样本必须读取生成的唯一补全资源包条目，避免预览继续展示旧章节清单。
+    /// 样本必须真的来自生成的章节表，而且每一章的标题都要能被线路识别 ——
+    /// 标题一改名，线路筛选就会静默失效，这条测试专门盯它。
     #[test]
-    fn demo_matches_the_generated_supplementary_pack_index() {
+    fn demo_matches_generated_pack_index_and_routes() {
         let snapshot = demo();
-        assert_eq!(snapshot.library.len(), 1, "预览应读取唯一补全资源包");
-        let pack = &snapshot.library[0];
-        assert_eq!(pack.number, 0);
-        assert_eq!(pack.id, "成人资源1");
-        assert_eq!(pack.title, "补全资源包");
-        assert_eq!(pack.files, 1054);
-        assert!(pack.bytes > 0);
+        let index: Value = serde_json::from_str(include_str!("../../packs/index.json")).unwrap();
+        assert_eq!(
+            snapshot.library.len(),
+            index["packs"].as_array().unwrap().len()
+        );
         for pack in &snapshot.library {
             assert!(!pack.id.is_empty(), "第 {} 章缺少 id", pack.number);
             assert!(!pack.title.is_empty(), "第 {} 章缺少标题", pack.number);
-            assert!(pack.bytes > 0, "{} 的体积不合理", pack.title);
+            if pack.number == 0 {
+                // 公共资源不是可读章节：没有时长/幕数/句数（索引里就是 0），只校验体积。
+                assert!(pack.bytes > 0, "{} 的体积不合理", pack.title);
+                continue;
+            }
+            assert!(
+                pack.minutes > 0 && pack.bytes > 0,
+                "{} 的时长/体积不合理",
+                pack.title
+            );
+            assert_ne!(
+                crate::theme::chapter_line(&pack.title).0,
+                "其他",
+                "标题「{}」没被任何线路识别，筛选会漏掉它",
+                pack.title
+            );
         }
         let total: usize = snapshot.library.iter().map(|pack| pack.bytes).sum();
         assert_eq!(total, snapshot.library_bytes());
-        assert_eq!(
-            snapshot.installed_count(),
-            snapshot.library.iter().filter(|pack| pack.installed).count()
-        );
+        assert_eq!(snapshot.installed_count(), snapshot.installed.len());
     }
 
     #[test]
     fn demo_marks_pending_and_installed_consistently() {
-        let mut snapshot = demo();
-        let current_pack_id = snapshot.library[0].id.clone();
-        snapshot.library[0].installed = false;
-        snapshot
-            .installed
-            .retain(|record| record.id != current_pack_id);
+        let snapshot = demo();
         let stale = snapshot.stale_installed().len();
-        assert_eq!(snapshot.pending_count(), 1, "补全资源包应展示待推送状态");
-        // 旧版本残留不算当前资源包安装数。
+        assert!(snapshot.library.iter().any(|pack| pack.installed));
+        // 旧版本残留不算内置章节，所以要减掉它才是「已装的内置章节」。
         assert_eq!(
-            snapshot.installed_count() + snapshot.pending_count(),
+            snapshot.installed_count() - stale + snapshot.pending_count(),
             snapshot.library.len()
         );
         assert_eq!(stale, 1, "样本里要有一条旧版本残留");
@@ -663,14 +719,7 @@ mod tests {
     /// 预览走的是插件解包回包的**同一个函数**。
     #[test]
     fn demo_saves_come_from_the_real_capture() {
-        let mut snapshot = demo();
-        snapshot.installed.push(InstalledView {
-            id: "共通线".into(),
-            name: "存档样本资源".into(),
-            bytes: 735_837,
-            files: 21,
-            stale: false,
-        });
+        let snapshot = demo();
         let rows = snapshot.saves();
         assert_eq!(
             rows.iter().filter(|save| save.is_auto()).count(),
@@ -700,18 +749,9 @@ mod tests {
             vec![1_789_195_631_509, 1_789_195_982_418, 1_789_196_006_924]
         );
         assert!(slots.iter().all(|save| save.chapter == "共通线 · 本章资源"));
-        // 「未安装」判定必须真的来自已安装列表，而不是写死的字段。
+        // 共通线图片随 RPK 内置，不依赖三条个人线包的安装列表。
         for save in &rows {
-            let on_band = snapshot
-                .installed
-                .iter()
-                .any(|record| record.id == save.pack_id);
-            assert_eq!(
-                save.missing,
-                !save.pack_id.is_empty() && !on_band,
-                "{} 的未安装标记不对",
-                save.chapter
-            );
+            assert!(!save.missing, "{} 的未安装标记不对", save.chapter);
         }
         assert_eq!(
             missing_save_count(&rows),
@@ -732,82 +772,71 @@ mod tests {
         );
     }
 
-    /// 存档页能渲染，而且「未安装」徽章真的出现在树里。
-    ///
-    /// 「未安装」这一条**不能再靠预览样本**：预览样本现在是真机回包（那一章装在手上，
-    /// 四条都可读），所以这里往**原始槽位**里再塞一条章节没装的手环存档 —— 徽章与
-    /// 禁用的「读档」是用户实机报过的问题，必须继续守着。
+    /// The native UI has been removed; the plugin page remains a single panel entry.
     #[test]
-    fn saves_page_renders_the_missing_badge() {
-        let mut snapshot = Snapshot::default();
-        snapshot.native_ui = true;
-        snapshot.page = Page::Saves;
-        snapshot.save_protocol = Some(1);
-        let orphan = json!({
-            "storyId": "visual-novel-template",
-            "chapter": 11,
-            "chapterTitle": "墨染希线 第1章",
-            "packId": "墨染希线 第1章", // 样本里没装这一章
-            "packScene": 3,
-            "currentScene": 3,
-            "currentDialogue": 0,
-            "savedAt": 1_789_196_120_000i64,
-            "choice": [],
-            "routeState": {},
-            "settings": { "textSpeed": 25, "textSize": 22, "autoPlaySpeed": "medium" }
-        });
-        snapshot.save_slots.push(orphan);
-        assert_eq!(
-            missing_save_count(&snapshot.saves()),
-            1,
-            "造出来的这条必须是未安装状态"
-        );
-
+    fn saves_page_renders_the_no_images_notice() {
+        let snapshot = demo();
         let tree = build(&snapshot);
-        assert_eq!(tree.tag, Tag::Div);
-        let texts = tree.texts();
-        assert!(
-            texts.contains(&"未安装"),
-            "存档页缺少「未安装」徽章：{texts:?}"
-        );
-        assert!(texts.contains(&"读档") && texts.contains(&"删除"));
-        assert!(texts.contains(&"导出到剪贴板") && texts.contains(&"从剪贴板导入"));
+        assert_eq!(tree.texts(), vec!["打开控制面板"]);
     }
 
-    /// 「未安装」是**派生态**：章节列表一变，同一份存档行上的徽章必须跟着变。
-    ///
-    /// 这条用例就是 2026-09 真机那个 bug 的守护（四条存档全标「未安装」，点「刷新」也不变）：
-    /// 上一版在收到 `stella.saves.data` 那一刻就把行算好存进状态，之后章节列表再更新
-    /// 也不会重算。这里全程**不动存档对象、也不重新读一次回包**，只换已安装章节列表，
-    /// 重新取一次快照 —— 徽章就得跟着翻过来。
+    #[test]
+    fn bonus_save_images_follow_the_heroine_asset_pack() {
+        let mut snapshot = demo();
+        snapshot.save_auto.as_mut().expect("样本里有自动存档")["packId"] = json!("番外·结灯");
+        for slot in &mut snapshot.save_slots {
+            slot["packId"] = json!("番外·结灯");
+        }
+        assert_eq!(
+            missing_save_count(&snapshot.saves()),
+            4,
+            "番外成人 CG 由结灯线插件包提供"
+        );
+
+        snapshot.installed.push(InstalledView {
+            id: "结灯线".into(),
+            name: "结灯线".into(),
+            bytes: 1,
+            files: 1,
+            stale: false,
+        });
+        assert_eq!(
+            missing_save_count(&snapshot.saves()),
+            0,
+            "安装结灯线后番外图片可用"
+        );
+    }
+
+    /// 「缺资源」是**派生态**：章节列表一变，同一份存档行上的提示必须跟着变。
+    /// 无论资源包在不在，剧情正文都能读；变化的是图片能力，不是读档资格。
     #[test]
     fn save_badges_follow_the_current_installed_list_not_a_cached_row() {
         // 用**真机夹具**里的真实章节 id（手环上装的就是这一章）。
         let message: Value = serde_json::from_str(BAND_SAVES_FIXTURE).expect("夹具必须是合法 JSON");
-        let band = band_envelope(&[message]).expect("真机回包必须能解包");
-        let pack_id = band.auto_save.as_ref().expect("夹具里有自动存档")["packId"]
-            .as_str()
-            .expect("存档里带 packId")
-            .to_string();
-        assert_eq!(pack_id, "共通线", "夹具里的章节 id 漂了，测试的前提就没了");
+        let mut band = band_envelope(&[message]).expect("真机回包必须能解包");
+        let pack_id = "千岁线2·初恋";
+        band.auto_save.as_mut().expect("夹具里有自动存档")["packId"] = json!(pack_id);
+        for slot in &mut band.slots {
+            slot["packId"] = json!(pack_id);
+        }
 
         let mut snapshot = Snapshot::default();
         snapshot.save_auto = band.auto_save.clone();
         snapshot.save_slots = band.slots.clone();
 
-        // ① 手环上还没装这一章（或章节列表还没回来）：四条全「未安装」，一条都读不了。
+        // ① 个人线包还没装（或章节列表还没回来）：四条全标缺图片，但仍可读档。
         let rows = snapshot.saves();
         assert_eq!(rows.len(), 4, "1 条自动存档 + 3 条手动槽");
         assert!(
-            rows.iter().all(|row| row.missing && !row.readable()),
-            "这时四条都不该可读"
+            rows.iter().all(|row| row.missing && row.readable()),
+            "缺资源包不影响读档"
         );
         assert_eq!(missing_save_count(&rows), 4);
 
-        // ② 只把这一章加进已安装列表 —— 别的什么都不做，重新取一次快照。
+        // ② 装上其所属的个人线包；章节正文与存档数据都不必改动。
         snapshot.installed = vec![InstalledView {
-            id: pack_id.clone(),
-            name: "共通线 · 本章资源".into(),
+            id: "千岁线".into(),
+            name: "千岁线".into(),
             bytes: 735_837,
             files: 21,
             stale: false,
@@ -815,7 +844,7 @@ mod tests {
         let rows = snapshot.saves();
         assert!(
             rows.iter().all(|row| !row.missing && row.readable()),
-            "章节装上了，四条都该可读"
+            "章节装上了，四条都有图"
         );
         assert_eq!(missing_save_count(&rows), 0);
 
@@ -824,23 +853,26 @@ mod tests {
         assert_eq!(snapshot.save_slots, band.slots);
     }
 
-    /// 顶栏的「N/15 章已安装」与存档行的「未安装」徽章必须**同源**：都是 `installed`。
+    /// 顶栏的个人线包计数与存档行的图片状态必须**同源**：都是 `installed`。
     ///
     /// 两处各看一份列表是这类 bug 的另一种长相（一个说装了、另一个说没装），
     /// 所以这里只动 `installed` 一份数据，断言两边一起翻。
     #[test]
     fn installed_count_and_save_badges_read_the_same_installed_list() {
         let mut snapshot = demo();
-        snapshot.library[0].id = "共通线".into();
-        snapshot.installed.retain(|record| !record.stale);
-        snapshot.installed[0].id = "共通线".into();
-        snapshot.installed[0].name = "补全资源包".into();
-        let pack_id = "共通线"; // 夹具中四条存档都属于本线路资源包
-        assert!(
-            snapshot.installed.iter().any(|record| record.id == pack_id),
-            "样本里第 1 章是装了的"
-        );
-        assert_eq!(snapshot.installed_count(), 1);
+        let pack_id = snapshot
+            .library
+            .iter()
+            .find(|pack| pack.installed)
+            .unwrap()
+            .id
+            .clone();
+        assert!(snapshot.installed.iter().any(|record| record.id == pack_id));
+        snapshot.save_auto.as_mut().expect("样本里有自动存档")["packId"] = json!(pack_id);
+        for slot in &mut snapshot.save_slots {
+            slot["packId"] = json!(pack_id);
+        }
+        assert_eq!(snapshot.installed_count(), snapshot.installed.len());
         assert!(
             snapshot.head_line().starts_with("已连接 · "),
             "顶栏要有已安装计数：{}",
@@ -856,25 +888,22 @@ mod tests {
         assert_eq!(
             snapshot.head_line(),
             format!(
-                "已连接 · 已装 {}/{} 个资源包",
+                "已连接 · {}/{} 章已安装",
                 before_count - 1,
                 snapshot.library.len()
             ),
             "顶栏那句必须来自当前已安装列表"
         );
-        // 徽章：同一次改动、同一份列表，四条一起变成「未安装」。
+        // 图片状态：同一次改动、同一份列表，四条一起变成缺图片。
         let rows = snapshot.saves();
-        assert_eq!(missing_save_count(&rows), 4, "徽章必须跟着同一份列表变");
+        assert_eq!(missing_save_count(&rows), 4, "图片状态必须跟着同一份列表变");
         for row in &rows {
-            let on_band = snapshot
-                .installed
-                .iter()
-                .any(|record| record.id == row.pack_id);
-            assert_eq!(
-                row.missing, !on_band,
-                "{} 的未安装标记与顶栏那份列表不一致",
+            assert!(
+                row.missing,
+                "{} 的缺图片标记与顶栏那份列表不一致",
                 row.chapter
             );
+            assert!(row.readable(), "缺图片不影响读档");
         }
     }
 }

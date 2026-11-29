@@ -7,13 +7,14 @@
 use super::snapshot::{LogFilter, NAV_PREFIX, Page, TransferMode};
 use super::theme::LINES;
 
-pub const OPEN_PANEL: &str = "open-panel";
-pub const OPEN_PANEL_ANYWAY: &str = "open-panel-anyway";
-pub const USE_NATIVE: &str = "use-native";
-pub const BACK_TO_LANDING: &str = "back-to-landing";
 pub const CONNECT: &str = "connect";
+pub const DEVICES_REFRESH: &str = "devices-refresh";
+pub const DEVICE_PREFIX: &str = "device:";
 pub const LAUNCH: &str = "launch";
-pub const SYNC_ALL: &str = "sync-all";
+/// 重新打开 HTML 控制面板窗口（用户关掉之后回来再开）。
+pub const OPEN_PANEL: &str = "open-panel";
+/// 即使手环探测发送失败，也继续打开 HTML 控制面板。
+pub const OPEN_PANEL_ANYWAY: &str = "open-panel-anyway";
 /// 从手环保留的断点接着传（`state.resume` 指向的那一章）。
 ///
 /// 「继续传输」是用户重连后唯一明确的诉求：断点卡片上的主按钮就挂这个动作，
@@ -22,18 +23,23 @@ pub const RESUME: &str = "resume";
 pub const REFRESH: &str = "refresh-list";
 pub const CLEAR_CACHE: &str = "clear-cache";
 pub const LOG_CLEAR: &str = "log-clear";
-pub const AUTO_ON: &str = "auto-launch:on";
-pub const AUTO_OFF: &str = "auto-launch:off";
 // ---- 存档 ----
 // 前缀刻意都带 `save-`，不会撞上上面的 `sync:` / `delete:` / `confirm:` / `logfilter:`。
 pub const SAVES_REFRESH: &str = "save-refresh";
 pub const SAVES_EXPORT: &str = "save-export";
 pub const SAVES_IMPORT: &str = "save-import";
 pub const SAVES_CANCEL_DELETE: &str = "save-cancel";
+/// 请求手环准备一份“当前游戏进度”，供下次点槽位时写入。
+pub const SAVES_CAPTURE: &str = "save-capture";
+pub const CLOUD_AUTHORIZE: &str = "cloud-authorize";
 pub const CLOUD_BINDING_CODE: &str = "cloud-binding-code";
+/// 把当前绑定命令写进系统剪贴板（原生界面用；HTML 面板自己有 copyText）。
+pub const CLOUD_COPY_CODE: &str = "cloud-copy-code";
 pub const CLOUD_SESSION: &str = "cloud-session";
 pub const CLOUD_SYNC: &str = "cloud-sync";
-pub const CLOUD_MIGRATE: &str = "cloud-migrate";
+pub const CLOUD_FORGET: &str = "cloud-forget";
+pub const OPEN_WEBSITE: &str = "open-website";
+pub const CHECK_UPDATE: &str = "check-update";
 /// 阅读统计：从手环重新读一次（页面上叫「读取统计 / 刷新统计」）。
 pub const STATS_REFRESH: &str = "stats-refresh";
 /// 自动存档的槽位键（手动存档用槽号字符串）。
@@ -41,6 +47,8 @@ pub const SAVE_AUTO_KEY: &str = "auto";
 pub const SAVE_LOAD_PREFIX: &str = "save-load:";
 pub const SAVE_DELETE_PREFIX: &str = "save-delete:";
 pub const SAVE_CONFIRM_PREFIX: &str = "save-delete-ok:";
+/// 把当前进度写进指定手动槽：`save-write:0`。
+pub const SAVE_WRITE_PREFIX: &str = "save-write:";
 
 /// 「全部线路」筛选的 id。
 pub const LINE_ALL: &str = "line:*";
@@ -112,6 +120,10 @@ pub fn save_confirm_id(slot: Option<usize>) -> String {
     format!("{SAVE_CONFIRM_PREFIX}{}", save_key(slot))
 }
 
+pub fn save_write_id(slot: usize) -> String {
+    format!("{SAVE_WRITE_PREFIX}{slot}")
+}
+
 /// 解析存档槽位键：`"auto"` → `None`，否则是槽号。
 fn parse_save_key(value: &str) -> Option<Option<usize>> {
     if value == SAVE_AUTO_KEY {
@@ -128,16 +140,19 @@ pub fn press_id(action: &str) -> String {
 /// 解析后的动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    OpenPanel,
-    OpenPanelAnyway,
-    UseNative,
-    BackToLanding,
     /// 切换页面。
     Nav(Page),
     Connect,
+    /// 重新枚举 AstroBox 当前在线设备。
+    DevicesRefresh,
+    /// 选择某个在线手环并连接（在线设备列表下标）。
+    Device(usize),
     /// 在手环上打开《星光咖啡馆与死神之蝶》。
     Launch,
-    SyncAll,
+    /// 重新打开 HTML 控制面板窗口。
+    OpenPanel,
+    /// 跳过失败的手环探测，仍然打开 HTML 控制面板窗口。
+    OpenPanelAnyway,
     Sync(usize),
     /// 接着手环上留有断点的那一章（`ResumeView` 指向的章节）。
     Resume,
@@ -145,9 +160,8 @@ pub enum Action {
     ClearCache,
     Delete(String),
     Chunk(usize),
-    /// 传输模式：正常（每 4 片确认）或激进（粗确认）。见 [`TransferMode`]。
+    /// 传输模式：正常（每 4 片确认）或激进（几乎不确认）。见 [`TransferMode`]。
     Mode(TransferMode),
-    AutoLaunch(bool),
     Line(Option<String>),
     LogFilter(LogFilter),
     LogClear,
@@ -155,16 +169,29 @@ pub enum Action {
     SavesRefresh,
     SavesExport,
     SavesImport,
+    /// 向手环请求“当前进度”快照，成功后保存当前进度到指定槽。
+    SavesCapture,
+    /// 把刚取得的当前进度写入指定手动槽（已有内容则覆盖）。
+    SavesWrite(usize),
     /// 读档：把这一槽设成手环上「继续阅读」的进度。`None` 表示自动存档。
     SavesLoad(Option<usize>),
     /// 第一次点删除：只是把这一行切到「确认删除」。
     SavesDelete(Option<usize>),
     SavesConfirmDelete(Option<usize>),
     SavesCancelDelete,
+    /// 用户明确授权当前 AstroBox 账号；首次进入账号页不会自动授权。
+    CloudAuthorize,
     CloudBindingCode,
+    /// 把当前绑定命令写进系统剪贴板（原生界面）。
+    CloudCopyCode,
     CloudSession,
     CloudSync,
-    CloudMigrate,
+    /// 清除本机设备凭证与 AstroBox 关联，不删除云端账号。
+    CloudForget,
+    /// 在系统浏览器打开项目官网。
+    OpenWebsite,
+    /// 查询官方插件源是否有更新。
+    CheckUpdate,
     // ---- 阅读统计 ----
     /// 从手环读一次阅读统计。
     StatsRefresh,
@@ -193,12 +220,11 @@ impl Action {
                 pack_list: true,
                 ..RefreshPlan::default()
             },
-            // ⚠️ 存档页的「刷新」必须**两样都刷**：存档行上的「未安装」徽章是拿
-            // **当前**已安装章节列表在渲染时现算的（`Snapshot::saves`）。只刷存档、不刷
-            // 章节列表的话，章节列表一变，用户点刷新也看不到任何变化 —— 2026-09 真机
-            // 就是这么报上来的（四条存档全标「未安装」，刷新也不变）。
+            // 存档页刷新：目录已经有权威结果时只拉存档；目录还没有（首次连接、
+            // 上一次目录读取失败）才顺带补一次 `pack.list`。旧实现每次都先扫一遍
+            // 手环文件系统，导致用户只想刷新几条存档也要等两轮。
             Action::SavesRefresh => RefreshPlan {
-                pack_list: true,
+                pack_list: false,
                 save_list: true,
                 ..RefreshPlan::default()
             },
@@ -276,6 +302,9 @@ pub fn parse(id: &str) -> Option<Action> {
     if let Some(page) = id.strip_prefix(NAV_PREFIX).and_then(Page::parse) {
         return Some(Action::Nav(page));
     }
+    if let Some(rest) = id.strip_prefix(DEVICE_PREFIX) {
+        return rest.parse::<usize>().ok().map(Action::Device);
+    }
     if let Some(rest) = id.strip_prefix(SYNC_PREFIX) {
         return rest.parse::<usize>().ok().map(Action::Sync);
     }
@@ -303,6 +332,9 @@ pub fn parse(id: &str) -> Option<Action> {
     if let Some(rest) = id.strip_prefix(SAVE_LOAD_PREFIX) {
         return parse_save_key(rest).map(Action::SavesLoad);
     }
+    if let Some(rest) = id.strip_prefix(SAVE_WRITE_PREFIX) {
+        return rest.parse::<usize>().ok().map(Action::SavesWrite);
+    }
     if let Some(rest) = id.strip_prefix(LINE_ALL.trim_end_matches('*')) {
         if rest.is_empty() || rest == "*" {
             return Some(Action::Line(None));
@@ -312,27 +344,28 @@ pub fn parse(id: &str) -> Option<Action> {
             .then(|| Action::Line(Some(rest.to_string())));
     }
     match id {
+        CONNECT => Some(Action::Connect),
+        DEVICES_REFRESH => Some(Action::DevicesRefresh),
+        LAUNCH => Some(Action::Launch),
         OPEN_PANEL => Some(Action::OpenPanel),
         OPEN_PANEL_ANYWAY => Some(Action::OpenPanelAnyway),
-        USE_NATIVE => Some(Action::UseNative),
-        BACK_TO_LANDING => Some(Action::BackToLanding),
-        CONNECT => Some(Action::Connect),
-        LAUNCH => Some(Action::Launch),
-        SYNC_ALL => Some(Action::SyncAll),
         RESUME => Some(Action::Resume),
         REFRESH => Some(Action::RefreshList),
         CLEAR_CACHE => Some(Action::ClearCache),
         LOG_CLEAR => Some(Action::LogClear),
-        AUTO_ON => Some(Action::AutoLaunch(true)),
-        AUTO_OFF => Some(Action::AutoLaunch(false)),
         SAVES_REFRESH => Some(Action::SavesRefresh),
         SAVES_EXPORT => Some(Action::SavesExport),
         SAVES_IMPORT => Some(Action::SavesImport),
         SAVES_CANCEL_DELETE => Some(Action::SavesCancelDelete),
+        SAVES_CAPTURE => Some(Action::SavesCapture),
+        CLOUD_AUTHORIZE => Some(Action::CloudAuthorize),
         CLOUD_BINDING_CODE => Some(Action::CloudBindingCode),
+        CLOUD_COPY_CODE => Some(Action::CloudCopyCode),
         CLOUD_SESSION => Some(Action::CloudSession),
         CLOUD_SYNC => Some(Action::CloudSync),
-        CLOUD_MIGRATE => Some(Action::CloudMigrate),
+        CLOUD_FORGET => Some(Action::CloudForget),
+        OPEN_WEBSITE => Some(Action::OpenWebsite),
+        CHECK_UPDATE => Some(Action::CheckUpdate),
         STATS_REFRESH => Some(Action::StatsRefresh),
         _ => None,
     }
@@ -346,8 +379,8 @@ mod tests {
     fn every_generated_id_parses_back() {
         assert_eq!(parse(&sync_id(7)), Some(Action::Sync(7)));
         assert_eq!(
-            parse(&delete_id("共通线 第1章 · 起始")),
-            Some(Action::Delete("共通线 第1章 · 起始".into()))
+            parse(&delete_id("共通线1·归乡")),
+            Some(Action::Delete("共通线1·归乡".into()))
         );
         assert_eq!(parse(&chunk_id(8192)), Some(Action::Chunk(8192)));
         for mode in TransferMode::ALL {
@@ -357,11 +390,12 @@ mod tests {
                 "{mode:?} 的 id 必须能解析回来"
             );
         }
+        // 不认识的模式名字不许被猜成某一档（老界面/手误都走这条路）。
         assert_eq!(parse("mode:ludicrous"), None);
         assert_eq!(parse(&line_id(None)), Some(Action::Line(None)));
         assert_eq!(
-            parse(&line_id(Some("栞那线"))),
-            Some(Action::Line(Some("栞那线".into())))
+            parse(&line_id(Some("玲线"))),
+            Some(Action::Line(Some("玲线".into())))
         );
         assert_eq!(
             parse(&log_filter_id(LogFilter::Error)),
@@ -386,22 +420,29 @@ mod tests {
     #[test]
     fn static_actions_parse() {
         assert_eq!(parse(CONNECT), Some(Action::Connect));
+        assert_eq!(parse(DEVICES_REFRESH), Some(Action::DevicesRefresh));
+        assert_eq!(parse("device:1"), Some(Action::Device(1)));
+        assert_eq!(parse("device:x"), None);
         assert_eq!(parse(LAUNCH), Some(Action::Launch));
-        assert_eq!(parse(SYNC_ALL), Some(Action::SyncAll));
+        assert_eq!(parse(OPEN_PANEL), Some(Action::OpenPanel));
+        assert_eq!(parse(OPEN_PANEL_ANYWAY), Some(Action::OpenPanelAnyway));
+        assert_eq!(parse("sync-all"), None);
         assert_eq!(parse(RESUME), Some(Action::Resume));
         assert_eq!(parse(REFRESH), Some(Action::RefreshList));
         assert_eq!(parse(CLEAR_CACHE), Some(Action::ClearCache));
         assert_eq!(parse(LOG_CLEAR), Some(Action::LogClear));
-        assert_eq!(parse(AUTO_ON), Some(Action::AutoLaunch(true)));
-        assert_eq!(parse(AUTO_OFF), Some(Action::AutoLaunch(false)));
         assert_eq!(parse(SAVES_REFRESH), Some(Action::SavesRefresh));
         assert_eq!(parse(SAVES_EXPORT), Some(Action::SavesExport));
         assert_eq!(parse(SAVES_IMPORT), Some(Action::SavesImport));
         assert_eq!(parse(SAVES_CANCEL_DELETE), Some(Action::SavesCancelDelete));
-        assert_eq!(parse(CLOUD_BINDING_CODE), Some(Action::CloudBindingCode));
-        assert_eq!(parse(CLOUD_SESSION), Some(Action::CloudSession));
-        assert_eq!(parse(CLOUD_SYNC), Some(Action::CloudSync));
-        assert_eq!(parse(CLOUD_MIGRATE), Some(Action::CloudMigrate));
+        assert_eq!(parse(SAVES_CAPTURE), Some(Action::SavesCapture));
+        assert_eq!(parse(&save_write_id(7)), Some(Action::SavesWrite(7)));
+        assert_eq!(parse("save-write:x"), None);
+        assert_eq!(parse(CLOUD_AUTHORIZE), Some(Action::CloudAuthorize));
+        assert_eq!(parse(CLOUD_COPY_CODE), Some(Action::CloudCopyCode));
+        assert_eq!(parse(CLOUD_FORGET), Some(Action::CloudForget));
+        assert_eq!(parse(OPEN_WEBSITE), Some(Action::OpenWebsite));
+        assert_eq!(parse(CHECK_UPDATE), Some(Action::CheckUpdate));
         assert_eq!(parse(STATS_REFRESH), Some(Action::StatsRefresh));
     }
 
@@ -445,8 +486,8 @@ mod tests {
     fn saves_page_refresh_repulls_the_chapter_list_too() {
         let plan = parse(SAVES_REFRESH).expect("存档页的刷新").refresh_plan();
         assert!(
-            plan.pack_list && plan.save_list,
-            "存档页的刷新必须两样都刷（存档 + 已安装章节列表），实际 {plan:?}"
+            !plan.pack_list && plan.save_list,
+            "存档页的常规刷新只读存档；目录缺失时宿主会补一次 pack.list，实际 {plan:?}"
         );
 
         // 章节页的刷新只管章节列表：那一页上没有存档行，顺手拉存档只是白花一次往返。
@@ -485,10 +526,7 @@ mod tests {
         // 存档页的刷新**不许**顺手拉统计：那一页上没有统计行，白花一次往返。
         let saves = parse(SAVES_REFRESH).expect("存档页的刷新").refresh_plan();
         assert!(!saves.stats_list);
-        assert_eq!(
-            refresh_steps(saves),
-            vec![RefreshStep::PackList, RefreshStep::SaveList]
-        );
+        assert_eq!(refresh_steps(saves), vec![RefreshStep::SaveList]);
     }
 
     /// 「刷新」的发送顺序：**章节列表在前、存档在后**。
@@ -503,8 +541,8 @@ mod tests {
         let saves_page = parse(SAVES_REFRESH).expect("存档页的刷新").refresh_plan();
         assert_eq!(
             refresh_steps(saves_page),
-            vec![RefreshStep::PackList, RefreshStep::SaveList],
-            "存档页刷新：先章节列表（给存档让出坑位），再存档列表"
+            vec![RefreshStep::SaveList],
+            "存档页常规刷新只读存档，章节目录只在缺失时补拉"
         );
 
         // 章节页只刷章节列表 —— 顺序表里就不该出现存档这一步。
@@ -548,8 +586,8 @@ mod tests {
         );
         // 但「删除」本身还在，而且没有 `confirm:` 这个前缀。
         assert_eq!(
-            parse(&delete_id("共通线 第1章 · 起始")),
-            Some(Action::Delete("共通线 第1章 · 起始".into()))
+            parse(&delete_id("共通线1·归乡")),
+            Some(Action::Delete("共通线1·归乡".into()))
         );
         // 存档那一套（不可恢复）保留确认：前缀与动作都还在。
         assert_eq!(
@@ -572,9 +610,6 @@ mod tests {
     fn line_all_is_wildcard_not_a_line_name() {
         assert_eq!(LINE_ALL, "line:*");
         assert_eq!(parse("line:*"), Some(Action::Line(None)));
-        assert_eq!(
-            parse("line:涼音线"),
-            Some(Action::Line(Some("涼音线".into())))
-        );
+        assert_eq!(parse("line:番外"), Some(Action::Line(Some("番外".into()))));
     }
 }

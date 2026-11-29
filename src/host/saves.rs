@@ -445,6 +445,20 @@ mod tests {
     }
 
     #[test]
+    fn cloud_conflict_copies_are_visible_in_save_rows() {
+        let mut conflict = slot("玲线1·序章", 12, 1_756_000_000_000);
+        conflict["cloudConflict"] =
+            json!({ "sourceId": "slot:original", "createdAt": "2026-11-01T00:00:00Z" });
+        let rows = band_rows(
+            &None,
+            &[conflict, slot("玲线1·序章", 13, 1_756_000_100_000)],
+            &[],
+        );
+        assert!(rows[0].conflict, "冲突副本必须能在界面上辨认");
+        assert!(!rows[1].conflict, "普通存档不该被冒充成冲突副本");
+    }
+
+    #[test]
     fn band_rows_put_the_auto_save_first_and_flag_missing_packs() {
         let slots = vec![
             slot("玲线1·序章", 12, 1_756_000_000_000),
@@ -458,7 +472,7 @@ mod tests {
         // 第 0 条一定是自动存档：界面靠这个决定哪一行不带「读档」。
         assert!(rows[0].is_auto());
         assert_eq!(rows[0].title(), "自动存档");
-        assert!(rows[0].missing, "自动存档那章没装也要标出来");
+        assert!(!rows[0].missing, "共通线图片随手环 RPK 内置");
 
         assert_eq!(rows[1].slot, Some(0));
         assert_eq!(rows[1].title(), "存档 1");
@@ -470,8 +484,8 @@ mod tests {
         assert_eq!(rows[1].time_label().len(), 11, "MM-DD HH:MM");
 
         assert_eq!(rows[2].slot, Some(1));
-        assert!(rows[2].missing, "包没装必须标未安装");
-        assert!(!rows[2].readable());
+        assert!(rows[2].missing, "包没装只影响图片");
+        assert!(rows[2].readable(), "缺图片仍可读剧情正文");
     }
 
     #[test]
