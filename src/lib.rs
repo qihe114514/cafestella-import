@@ -244,14 +244,16 @@ fn major_version(app_version: &str) -> Option<u32> {
 
 /// `hello-ok` 到手时判定「手环上的游戏是不是 1.x 旧代」。
 ///
-/// 判据：报上来的主版本号 < 2 就是旧代 —— 2.0 起存档结构与章节包格式都换了，
-/// 插件里的章节包（线路合并版）旧版游戏根本读不了，所以要拦在同步之前。
+/// 判据：报上来的主版本号恰好为 1 就是旧代 —— 2.0 起存档结构与章节包格式都换了。
+/// 当前应用使用 `0.x` 内测版本名，但已经是新代，不能按“小于 2”拦截，
+/// 因为插件里的章节包（线路合并版）旧版游戏根本读不了，所以要拦在同步之前。
 /// 连版本号都报不上来的（`None`），只有**同时拿不出存档能力**才按旧代算：
 /// 2.x 一定既报版本又报 saves 能力，两者都缺说明是更老的 1.x；
 /// 但只缺版本号、能力齐全的，宁可放过也不误拦（界面不该凭猜测禁用同步）。
 fn hello_reports_legacy(app_version: &str, supports_saves: bool) -> bool {
     match major_version(app_version) {
-        Some(major) => major < 2,
+        Some(1) => true,
+        Some(_) => false,
         None => !supports_saves,
     }
 }
@@ -8460,6 +8462,7 @@ mod tests {
         assert_eq!(major_version("2.10.3"), Some(2));
         assert_eq!(major_version("1.6.3"), Some(1));
         assert_eq!(major_version("v2.0.0"), Some(2), "带 v 前缀也要认");
+        assert_eq!(major_version("0.8.2"), Some(0));
         assert_eq!(major_version("未知"), None);
         assert_eq!(major_version(""), None);
     }
@@ -8473,6 +8476,10 @@ mod tests {
             "1.x 就是有存档通道也要拦：存档结构和包格式都换了"
         );
         assert!(hello_reports_legacy("1.0.0", false));
+        assert!(
+            !hello_reports_legacy("0.8.2", true),
+            "当前 0.x 内测版本名不能误判成旧代"
+        );
         assert!(!hello_reports_legacy("2.0.0", true));
         assert!(
             !hello_reports_legacy("2.5.1", false),
