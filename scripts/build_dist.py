@@ -34,16 +34,10 @@ def packaged_files() -> list[tuple[Path, str]]:
         candidate = ROOT / name
         if candidate.is_file():
             items.append((candidate, name))
-        elif candidate.is_dir():
-            # 目录条目：递归收集所有文件（字体等成组资源，manifest 只写目录名）。
-            # 包内路径保持相对结构，宿主解包后仍在同一子目录下。
-            for path in sorted(candidate.rglob('*')):
-                if path.is_file():
-                    items.append((path, path.relative_to(ROOT).as_posix()))
         else:
             missing.append(name)
     if missing:
-        raise SystemExit('manifest.additional_files 里声明了不存在的文件：' + '、'.join(missing))
+        raise SystemExit('manifest.additional_files 里必须逐项指向实际文件（目录不支持下载）：' + '、'.join(missing))
     return items
 
 
