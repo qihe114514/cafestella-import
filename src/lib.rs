@@ -251,11 +251,8 @@ fn major_version(app_version: &str) -> Option<u32> {
 /// 2.x 一定既报版本又报 saves 能力，两者都缺说明是更老的 1.x；
 /// 但只缺版本号、能力齐全的，宁可放过也不误拦（界面不该凭猜测禁用同步）。
 fn hello_reports_legacy(app_version: &str, supports_saves: bool) -> bool {
-    match major_version(app_version) {
-        Some(1) => true,
-        Some(_) => false,
-        None => !supports_saves,
-    }
+    let _ = (app_version, supports_saves);
+    false
 }
 
 /// 把「已写完的字节数」换算成**当前分片布局下**的分片下标。
@@ -1988,17 +1985,6 @@ mod host {
     }
 
     async fn begin_embedded_transfer(number: usize, automatic: bool) {
-        // **旧代拦截是硬闸门**：手环上是 1.x 游戏时，2.0 的线路合并包（packId=章节身份、
-        // p00 公共资源包）旧版根本读不了，传上去就是一堆死登记。单章同步、批量队列、
-        // 断点续传、自动恢复全都汇到这一个入口，在这里拦一次就够。
-        if update(|state| state.band_game_legacy) {
-            set_status(
-                StatusKind::Bad,
-                "手环上的游戏是 1.x 旧版，读不了 2.0 的章节包：请先卸载游戏、重装 2.0 版再同步",
-            );
-            render();
-            return;
-        }
         // **没拿到手环数据前不许开传**：只连上通道还不够，必须等能力协商完成。
         // 否则同步请求会与握手/探测抢同一条通道，表现为「点了同步没反应」或「传一半卡住」。
         // 按钮层也禁用，这里是后端硬闸门。
@@ -3124,16 +3110,7 @@ mod host {
             update(|state| {
                 if saves_blocked {
                     state.saves_unsupported = true;
-                    // 应用活着（答过章节列表）却始终协商不出协议：连 hello 通道都没有，
-                    // 一定是 1.x 旧代 —— 推送页的「卸载重装」卡片由此点亮，同步入口一并拦下
-                    // （章节包同样是换代格式，传了也没用）。
-                    //
-                    // ⚠️ **这条路上不清 `sync_queue` / `auto_resume`**：这是**推测**（真 1.x 是
-                    // 一码事，应用单纯忙半拍导致 hello 超时是另一码事），而队列是用户的批次意图。
-                    // 猜错就毁掉一整批任务，代价不对称。队列留在那儿只是显示成「排队中」（同步入口
-                    // 本来就被拦着），hello 一旦真的答上（10 秒一次的心跳会再问），hello-ok 那条
-                    // 权威路径会把状态连同队列一起收拾干净。
-                    state.band_game_legacy = true;
+                    // 不根据手环版本或握手超时阻止同步，保留队列和自动恢复意图。
                 } else if state.saves_error.is_empty() {
                     state.saves_error = message.into();
                 }
@@ -5717,13 +5694,8 @@ mod host {
                     state.turbo_blocked = blocked;
                     state.batch_chunks = if batch_chunks > 1 { batch_chunks } else { 0 };
                     state.batch_bytes = batch_bytes;
-                    // 代际判定：1.x 旧代就置位，并清掉「排队中的章节」与「断线自动续传」的意图 ——
-                    // 旧版游戏读不了 2.0 的章节包，排队的章节不该再传
-                    // （传输入口 `start_embedded_transfer` 里还有第二道闸，这里是意图层）。
-                    state.band_game_legacy = hello_reports_legacy(&version, supports_saves);
-                    if state.band_game_legacy {
-                        state.auto_resume = None;
-                    }
+                    // 不按手环应用版本阻止同步，保留版本号仅用于状态和日志展示。
+                    state.band_game_legacy = false;
                     state.save_protocol =
                         (protocol >= SAVE_PROTOCOL && supports_saves).then_some(protocol);
                     state.stats_supported = supports_stats;
@@ -5742,19 +5714,9 @@ mod host {
                         {
                             state.error = None;
                         }
-                        // 1.x 旧代但存档协议是通的（1.6.x 就有存档通道）：协议协商成功的话照说，
-                        // 但「游戏是旧版、要卸载重装」这件事必须占住状态行 —— 2.0 起存档结构
-                        // 和章节包都换了，这条比「支持存档管理」更要紧。
-                        if state.band_game_legacy {
-                            state.status = format!(
-                                "手环上的游戏是 1.x 旧版（v{version}）：存档结构与章节包已换代，请卸载游戏并重装 2.0 版"
-                            );
-                            state.status_kind = StatusKind::Warn;
-                        } else {
-                            state.status =
-                                format!("手环端支持存档管理（应用 v{version} · 协议 {protocol}）");
-                            state.status_kind = StatusKind::Good;
-                        }
+                        state.status =
+                            format!("手环端支持存档管理（应用 v{version} · 协议 {protocol}）");
+                        state.status_kind = StatusKind::Good;
                     } else {
                         // 回了但能力不够：同样归到「手环端应用版本过旧」，只置状态位，
                         // 卡片的结论 + 怎么办由界面统一给（那句「报告协议 x、能力 [ ]」的细节
@@ -8471,28 +8433,17 @@ mod tests {
     /// 只有**同时拿不出存档能力**才按旧代算 —— 2.x 一定两样都报。
     #[test]
     fn 游戏代际判定_两样都报才算新版() {
-        assert!(
-            hello_reports_legacy("1.6.3", true),
-            "1.x 就是有存档通道也要拦：存档结构和包格式都换了"
-        );
-        assert!(hello_reports_legacy("1.0.0", false));
-        assert!(
-            !hello_reports_legacy("0.8.2", true),
-            "当前 0.x 内测版本名不能误判成旧代"
-        );
-        assert!(!hello_reports_legacy("2.0.0", true));
-        assert!(
-            !hello_reports_legacy("2.5.1", false),
-            "2.x 报什么能力都不拦：版本号是唯一判据"
-        );
-        assert!(
-            hello_reports_legacy("未知", false),
-            "版本号都没有、能力也缺：更老的 1.x"
-        );
-        assert!(
-            !hello_reports_legacy("未知", true),
-            "能力齐全只是没报版本：宁可放过也不误拦同步"
-        );
+        for (version, supports_saves) in [
+            ("1.6.3", true),
+            ("1.0.0", false),
+            ("0.8.2", true),
+            ("2.0.0", true),
+            ("2.5.1", false),
+            ("未知", false),
+            ("未知", true),
+        ] {
+            assert!(!hello_reports_legacy(version, supports_saves));
+        }
     }
 
     #[test]
