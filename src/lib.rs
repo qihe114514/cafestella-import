@@ -1075,7 +1075,7 @@ mod host {
     mod web;
 
     /// 手环上《星光咖啡馆与死神之蝶》的包名（interconnect 收发都用它）。
-    const PACKAGE_NAME: &str = "cn.cafestella.qihe";
+    const PACKAGE_NAME: &str = "cn.qihe.cafestella";
 
     /// v4 的宿主接口按值收字符串（WIT 没有引用），这里统一收一次口 ——
     /// 调用点仍然写 `&str`，迁移只改这一层。

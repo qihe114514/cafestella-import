@@ -532,7 +532,7 @@ fn demo_logs() -> Vec<LogLine> {
         ),
         (
             LogLevel::Info,
-            "INFO launched watch app package=\"cn.cafestella.qihe\"",
+            "INFO launched watch app package=\"cn.qihe.cafestella\"",
         ),
         (LogLevel::Warn, "WARN probe timeout, retrying attempt=1"),
         (LogLevel::Info, "INFO handshake ok, installed packs=5"),

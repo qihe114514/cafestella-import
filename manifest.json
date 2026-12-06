@@ -1,8 +1,8 @@
 {
   "name": "星光咖啡馆导入器",
   "icon": "icon.png",
-  "version": "4.6.19",
-  "versionCode": 347,
+  "version": "4.6.20",
+  "versionCode": 348,
   "description": "同步《星光咖啡馆与死神之蝶》补全资源包，并管理存档、云同步与阅读统计（API Level 4）",
   "author": "其核",
   "website": "https://miband.qihe0507.top/",
