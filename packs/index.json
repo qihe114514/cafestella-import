@@ -1,24 +1,13 @@
 {
- "generatedAt": 1797002396,
+ "generatedAt": 1797009638,
  "packs": [
   {
    "number": 0,
    "id": "成人资源1",
    "title": "补全资源包 1",
    "file": "adult00.pack",
-   "bytes": 10572443,
-   "files": 760,
-   "minutes": 0,
-   "scenes": 0,
-   "dialogues": 0
-  },
-  {
-   "number": 1,
-   "id": "成人资源2",
-   "title": "补全资源包 2",
-   "file": "adult01.pack",
-   "bytes": 5134889,
-   "files": 387,
+   "bytes": 4483254,
+   "files": 278,
    "minutes": 0,
    "scenes": 0,
    "dialogues": 0
